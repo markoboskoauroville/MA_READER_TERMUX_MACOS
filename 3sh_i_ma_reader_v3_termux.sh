@@ -9637,7 +9637,7 @@ function renderLibrary(){
     const opened = (m.opened||0) > (m.created||0);
     const when = (opened ? "opened " : "") + new Date((opened?m.opened:(m.created||0))*1000)
       .toLocaleDateString(undefined,{day:"2-digit",month:"short"})
-      + (m.pos>0 && m.units ? " &middot; at " + Math.min(m.pos+1,m.units) + " of" : "");
+      + (m.pos>0 && m.units ? " &middot; at sentence " + Math.min(m.pos+1,m.units) : "");
     const sum = m.summary ? `<div class="lsum"></div>` : "";
     row.innerHTML =
       `<div class="meta"><b></b><small>${when} &middot; ${m.units||0} sentences</small>${sum}</div>`;
