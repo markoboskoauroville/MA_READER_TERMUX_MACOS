@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 ###############################################################################
-# MA READER TERMUX  (Edge / Speechify)  -  installer for Termux   edition: v3.50
+# MA READER TERMUX  (Edge / Speechify)  -  installer for Termux   edition: v3.51
 #
 # repo: MA_READER_TERMUX_MACOS
 #
@@ -384,7 +384,7 @@ logo() {   # six row colours, top light to bottom ember
 }
 banner_fire() {
   logo "$GLOW" "$GOLD" "$AMBER" "$FLAME" "$EMBER" "$COAL"
-  printf '   %sR E A D E R%s  %sv3.50%s\n' "$KEY" "$OFF" "$VIOLET" "$OFF"
+  printf '   %sR E A D E R%s  %sv3.51%s\n' "$KEY" "$OFF" "$VIOLET" "$OFF"
   printf '   %sFire | the Word, the MA ecosystem%s\n\n' "$DIM" "$OFF"
 }
 banner_ash() {
@@ -1200,7 +1200,10 @@ def lib_list():
         meta["id"] = tid
         meta.setdefault("summary", "")
         out.append(meta)
-    out.sort(key=lambda m: m.get("created", 0), reverse=True)
+    # Recently opened first (v3.51): a text Marko opened yesterday sits above
+    # one he pasted last month and never came back to.
+    out.sort(key=lambda m: max(m.get("opened", 0), m.get("created", 0)),
+             reverse=True)
     return out
 
 def lib_text(tid):
@@ -4959,7 +4962,40 @@ def api_library():
 def api_library_open(tid):
     if not os.path.isdir(os.path.join(LIB_DIR, tid)):
         abort(404)
-    return jsonify(text_payload(tid))
+    p = text_payload(tid)
+    m = lib_meta_touch(tid, opened=int(time.time()))
+    p["pos"] = int(m.get("pos", 0) or 0)
+    return jsonify(p)
+
+def lib_meta_touch(tid, **kw):
+    """Write "opened" (when it was last opened) or "pos" (the sentence he
+    stopped at) into the text's meta.json, so the library can list the
+    recently opened first and a text continues where it was left."""
+    mf = os.path.join(LIB_DIR, tid, "meta.json")
+    try:
+        m = json.load(open(mf, encoding="utf-8"))
+    except Exception:
+        return {}
+    m.update(kw)
+    try:
+        tmp = mf + ".tmp"
+        json.dump(m, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+        os.replace(tmp, mf)
+    except Exception:
+        pass
+    return m
+
+@app.route("/api/library/<tid>/pos", methods=["POST"])
+def api_library_pos(tid):
+    if not os.path.isdir(os.path.join(LIB_DIR, tid)):
+        abort(404)
+    data = request.get_json(silent=True) or {}
+    try:
+        pos = max(0, int(data.get("pos", 0)))
+    except Exception:
+        pos = 0
+    lib_meta_touch(tid, pos=pos)
+    return jsonify({"ok": True, "pos": pos})
 
 @app.route("/api/library/<tid>/delete", methods=["POST"])
 def api_library_delete(tid):
@@ -6642,7 +6678,7 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
   <section class="view hidden" id="helpView">
     <div class="help">
       <h2>How MA Reader works</h2>
-      <p class="sub">MA Reader <span id="appVer">v3.50 &middot; Edge / Speechify</span></p>
+      <p class="sub">MA Reader <span id="appVer">v3.51 &middot; Edge / Speechify</span></p>
       <p class="lead">MA Reader turns any text into speech and lights up each
         word as it is spoken. There are two ways to read.</p>
 
@@ -8660,7 +8696,7 @@ function clearWords(i){
 
 /* ---------- highlight ---------- */
 function highlight(i, paused){
-  CLK.lastWord = -2;
+  CLK.lastWord = -2; savePos(i);
   /* A Markdown text has no .sent elements: a sentence is a RANGE of word
      spans. Same idea, same classes, different container. */
   if(MD.mapped){ mdHighlight(i, paused); updateCounter(); return; }
@@ -9543,10 +9579,26 @@ function openPayload(p, autoplay){
   handedOff = false; clearWarm(); boundsCache.clear(); silCache.clear();
   $("#readerTitle").textContent = ST.title;
   renderDoc(); markSession(); updateCounter(); showReader();
-  prefetchAhead(-1);
-  if(autoplay){ startAt(0); }
-  else{ highlight(0, true); setPlayIcon(false); ST.playing=false;
-        setStatus("Press play to start."); }
+  /* Continue where it was left (v3.51), like a film in a player. "Remember
+     position" off, or a text never opened before, starts at the top. */
+  let at = (ST.resume && p.pos>0 && p.pos<ST.sentences.length-1) ? Math.round(p.pos) : 0;
+  POS_SENT = at;
+  prefetchAhead(at-1);
+  if(autoplay){ startAt(at); }
+  else{ ST.idx = at; highlight(at, true); setPlayIcon(false); ST.playing=false;
+        setStatus(at ? "Continues from sentence "+(at+1)+" of "+ST.sentences.length+". Press play."
+                     : "Press play to start."); }
+  loadLibrary();
+}
+let POS_SENT = -1, POS_TIMER = 0;
+function savePos(i){
+  if(!ST.tid || i===POS_SENT) return;
+  const tid = ST.tid; POS_SENT = i;
+  clearTimeout(POS_TIMER);
+  POS_TIMER = setTimeout(()=>{
+    api("/api/library/"+tid+"/pos",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({pos:i})}).catch(()=>{});
+  }, 600);
 }
 function readPasted(){
   const text = $("#pasteBox").value;
@@ -9582,8 +9634,10 @@ function renderLibrary(){
   if(!list.length){ box.innerHTML = '<div class="empty">Nothing matches that search.</div>'; libPaintBar(); return; }
   list.forEach(m=>{
     const row = document.createElement("div"); row.className="lib-row"; row.dataset.id=m.id;
-    const when = new Date((m.created||0)*1000)
-      .toLocaleDateString(undefined,{day:"2-digit",month:"short"});
+    const opened = (m.opened||0) > (m.created||0);
+    const when = (opened ? "opened " : "") + new Date((opened?m.opened:(m.created||0))*1000)
+      .toLocaleDateString(undefined,{day:"2-digit",month:"short"})
+      + (m.pos>0 && m.units ? " &middot; at " + Math.min(m.pos+1,m.units) + " of" : "");
     const sum = m.summary ? `<div class="lsum"></div>` : "";
     row.innerHTML =
       `<div class="meta"><b></b><small>${when} &middot; ${m.units||0} sentences</small>${sum}</div>`;
