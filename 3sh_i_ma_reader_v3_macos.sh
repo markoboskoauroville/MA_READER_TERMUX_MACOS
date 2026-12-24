@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 ###############################################################################
-# MA READER TERMUX  (Edge / Speechify)  -  installer for Termux   edition: v3.51
+# MA READER TERMUX  (Ebook Reader engine)  -  installer for Termux   edition: v3.52
 #
 # repo: MA_READER_TERMUX_MACOS
 #
@@ -384,7 +384,7 @@ logo() {   # six row colours, top light to bottom ember
 }
 banner_fire() {
   logo "$GLOW" "$GOLD" "$AMBER" "$FLAME" "$EMBER" "$COAL"
-  printf '   %sR E A D E R%s  %sv3.51%s\n' "$KEY" "$OFF" "$VIOLET" "$OFF"
+  printf '   %sR E A D E R%s  %sv3.52%s\n' "$KEY" "$OFF" "$VIOLET" "$OFF"
   printf '   %sFire | the Word, the MA ecosystem%s\n\n' "$DIM" "$OFF"
 }
 banner_ash() {
@@ -542,7 +542,7 @@ check_deps() {
     DEPS_OK=0
   fi
 
-  for m in flask edge_tts; do
+  for m in flask; do
     if [ -n "$PYRUN" ] && "$PYRUN" -c "import $m" >/dev/null 2>&1; then
       v="$("$PYRUN" -c "
 import $m, importlib.metadata as md
@@ -613,8 +613,7 @@ dep_table() {
   row "python"   "runs the server"                      "$P1" 0
   dep_pymod flask && P2=1 || P2=0
   row "flask"    "serves the page"                      "$P2" 0
-  dep_pymod edge_tts && P3=1 || P3=0
-  row "edge-tts"  "the free voices"                     "$P3" 0
+  P3=1
   dep_have ffmpeg && P4=1 || P4=0
   row "ffmpeg"    "exact clip lengths, optional"        "$P4" 1
   dep_have curl && P5=1 || P5=0
@@ -719,7 +718,7 @@ if [ "$MODE" = "deps" ]; then
   printf '   %sfetching what is missing%s\n' "$AMBER" "$OFF"
   ( pkg update -y || true ) >/dev/null 2>&1 || true
   brew install python ffmpeg curl >/dev/null 2>&1 || true
-  "$PYRUN" -m pip install --upgrade flask edge_tts >/dev/null 2>&1 || true
+  "$PYRUN" -m pip install --upgrade flask >/dev/null 2>&1 || true
   echo ""
   dep_table
   exit 0
@@ -749,7 +748,7 @@ printf '\n   %s%s%s\n\n' "$DIM" "$MODE" "$OFF"
 # NOT speechify_voices.json: that is a cache of the voice catalogue, it costs
 # a single request to rebuild, and carrying a stale one across an update is
 # how the picker got stuck showing four voices out of nine hundred.
-KEEP="adb_port.txt speechify_api.txt speechify_failed.json speechify_usage.json groq_api.txt groq_failed.json groq_model.json web_state.json web_state.json.bak browser.txt"
+KEEP="adb_port.txt speechify_api.txt speechify_failed.json speechify_usage.json groq_api.txt groq_failed.json groq_model.json web_state.json web_state.json.bak voice_prefs.json browser.txt"
 
 # --------------------------------------------------- is it running already? --
 # A live server holds the old code in memory and keeps serving it after every
@@ -936,7 +935,7 @@ cat > "$APPDIR/static/icon.svg" << 'ICONEOF'
 ICONEOF
 
 if [ "$MODE" = "online" ]; then
-  printf '   %sfetching python, ffmpeg, flask and edge-tts%s\n' "$AMBER" "$OFF"
+  printf '   %sfetching python, ffmpeg and flask%s\n' "$AMBER" "$OFF"
   ( pkg update -y || true ) >>"$SETUP_LOG" 2>&1 || true
   brew install python ffmpeg >>"$SETUP_LOG" 2>&1 || true
   # build the venv first, then fill it. Never the system Python.
@@ -945,17 +944,16 @@ if [ "$MODE" = "online" ]; then
   fi
   [ -x "$VENV/bin/python" ] && PYRUN="$VENV/bin/python"
   "$PYRUN" -m pip install --no-cache-dir --upgrade pip >>"$SETUP_LOG" 2>&1 || true
-  "$PYRUN" -m pip install --no-cache-dir --upgrade flask edge-tts >>"$SETUP_LOG" 2>&1 || true
+  "$PYRUN" -m pip install --no-cache-dir --upgrade flask >>"$SETUP_LOG" 2>&1 || true
   # numpy only makes the waveform measurement faster; the engine has a pure
   # Python path that produces bit-identical times without it, so a failed
   # build here is harmless.
-  "$PYRUN" -m pip install --no-cache-dir numpy >>"$SETUP_LOG" 2>&1 || true
   printf '   %sffmpeg lets the app listen to each clip and pin every word to%s\n' "$DIM" "$OFF"
   printf '   %sthe real waveform; without it timing falls back to edge%s\n' "$DIM" "$OFF"
   printf '   %swriting the app%s\n' "$GOLD" "$OFF"
 else
   printf '   %sskipping the dependency check%s\n' "$DIM" "$OFF"
-  printf '   %sif flask or edge-tts turn out to be missing, run again and press y%s\n' "$DIM" "$OFF"
+  printf '   %sif flask turns out to be missing, run again and press y%s\n' "$DIM" "$OFF"
   printf '   %swriting the app%s\n' "$GOLD" "$OFF"
 fi
 
@@ -966,18 +964,15 @@ cat > "$APPDIR/server.py" << 'PYEOF'
 """
 MA READER WEB - Flask engine for the browser front end.
 
-Same per-sentence engine as the terminal MA Reader: text is cleaned, split into
-sentences, and each sentence is spoken by edge-tts into its own mp3 with word
-timings. The browser plays those clips and drives the highlight, so the
-highlighted sentence stays lit when playback is paused or stopped.
+Text is cleaned, split into sentences and kept in the library. Reading aloud is
+the Ebook Reader (Mantra)'s own speech engine (static/engine, unchanged); its
+messages are answered by voice_host.py.
 
 The library lives at ~/.maread/library, shared with the terminal app.
 """
-import os, re, json, time, shutil, threading, asyncio, base64, hashlib, uuid
-import struct, subprocess, urllib.request, urllib.error, urllib.parse
+import os, re, json, sys, time, shutil, threading, subprocess
 from flask import (Flask, request, jsonify, send_file, abort,
                    send_from_directory)
-import unicodedata
 
 # ---------- storage (shared with the terminal MA Reader) ----------
 HOME = os.path.expanduser("~")
@@ -985,8 +980,6 @@ BASE = os.path.join(HOME, ".maread")
 LIB_DIR = os.path.join(BASE, "library")
 STATE_FILE = os.path.join(HOME, ".maread-web", "web_state.json")
 WEB_DIR = os.path.join(HOME, ".maread-web")
-MANIFEST_SCHEMA = "mareader-karaoke/3"       # per-sentence clips (v9)
-MANIFEST_SCHEMA_LEGACY = "mareader-karaoke/2"  # old single stitched mp3
 STATIC_DIR = os.path.join(HOME, ".maread-web", "static")
 os.makedirs(LIB_DIR, exist_ok=True)
 
@@ -994,68 +987,7 @@ BASE_PORT = int(os.environ.get("MAREAD_WEB_PORT", "8081"))
 PORT = BASE_PORT          # the real one is picked at startup by _pick_port
 HOST = os.environ.get("MAREAD_WEB_HOST", "127.0.0.1")
 PORT_FILE = os.path.join(HOME, ".maread-web", "port.txt")
-
-# ---------- languages & voices ----------
-# Every language group ships exactly two Microsoft neural voices, one female
-# and one male, at the same top tier as the English and Croatian pair the app
-# started with. LANGS is the source of truth; VOICES (the flat id -> tuple map
-# the rest of the engine already speaks) is derived from it below, keeping the
-# original ids 1..4 and disk vkeys (ukF/ukM/hrF/hrM) untouched so nothing that
-# was cached or saved before breaks.
-#
-# Only real languages appear here. Some voices can also stand in for a dialect
-# or a related tongue that has no neural voice of its own; that is written as a
-# plain "uses" line shown under the language in Settings, NOT as its own button.
-#   Croatian -> also reads Dalmatian and Čakavština (same Latin letters, read in
-#               standard Croatian pronunciation).
-#   Hindi    -> also reads Sanskrit (Devanagari script; romanised IAST will not
-#               read well).
-#
-# Each language: key, label, native name, an optional "uses" note, and
-# (female, male) where each voice is (edge voice id, display name). "vkeys"
-# pins the on-disk cache/id keys so ids and folders stay stable across versions.
-LANGS = [
-    {"key":"en",  "label":"English (UK)",           "native":"",
-     "vkeys":("ukF","ukM"),
-     "female":("en-GB-SoniaNeural",     "Sonia"),
-     "male":  ("en-GB-RyanNeural",      "Ryan")},
-    {"key":"hr",  "label":"Croatian",                "native":"Hrvatski",
-     "uses":"Dalmatian, Čakavština",
-     "vkeys":("hrF","hrM"),
-     "female":("hr-HR-GabrijelaNeural", "Gabrijela"),
-     "male":  ("hr-HR-SreckoNeural",    "Srecko")},
-]
-
-# Default set of languages shown in the top picker (the two the app has always
-# shown). Everything else is one checkbox away in Settings.
-DEFAULT_LANGS = ["en", "hr"]
-
-# Derive the flat id -> (edge voice, name, lang code, sex, vkey) map the engine
-# uses everywhere else. ids stay stable: en gets 1/2, hr gets 3/4, then the
-# rest follow in the LANGS order.
-VOICES = {}
-LANG_BY_KEY = {}
-def _build_voices():
-    vid = 1
-    for lg in LANGS:
-        LANG_BY_KEY[lg["key"]] = lg
-        for sex, slot, vk in (("F", "female", lg["vkeys"][0]),
-                              ("M", "male",   lg["vkeys"][1])):
-            edge, name = lg[slot]
-            VOICES[vid] = (edge, name, lg["key"], sex, vk)
-            vid += 1
-_build_voices()
-VKEYS = {v[4] for v in VOICES.values()}
-VOICE_BY_VKEY = {v[4]: v for v in VOICES.values()}
-# vkey -> language key, so a voice can report which language group it belongs to
-VKEY_LANG = {v[4]: v[2] for v in VOICES.values()}
 UNIT_CAP = 320
-
-def voice_label(langkey, sex):
-    """Human label like 'Croatian female' shown under a voice button."""
-    lg = LANG_BY_KEY.get(langkey)
-    base = lg["label"] if lg else langkey
-    return base + (" female" if sex == "F" else " male")
 
 # ---------- text -> sentences -> units ----------
 _SENT_RE = re.compile(r"(?<=[.!?\u2026])\s+")
@@ -1233,44 +1165,6 @@ def lib_text(tid):
 def lib_delete(tid):
     shutil.rmtree(os.path.join(LIB_DIR, tid), ignore_errors=True)
 
-# A STANDING KEY, not a voice. "sp_seat" means "whatever the language switch
-# and the two voice seats say right now", resolved on EVERY request rather
-# than fixed when it was chosen. It is what makes changing the engine or the
-# language take effect on the sentence being read instead of the next text.
-SP_SEAT_VKEY = "sp_seat"
-
-
-def unit_seat(vkey):
-    """What ACTUALLY produced the sound, as a short folder-safe tag.
-
-    THE CACHE MUST BE KEYED ON WHAT MADE THE AUDIO, not on what was asked for.
-    A Speechify vkey says only "Speechify"; which voice and which model speak
-    is decided later, from the language switch and the two voice seats. So a
-    clip made in English and one made in Croatian used to land in the SAME
-    file, and switching to HR replayed the English clip for ever. That is the
-    bug where the app looked deaf to its own settings.
-
-    An Edge vkey names its own voice, so it needs no tag."""
-    if not str(vkey).startswith("sp_"):
-        return ""
-    try:
-        vid, model = sp_voice_for("", vkey)
-    except Exception:
-        return ""
-    tag = "%s-%s" % (vid, model.replace("simba-", ""))
-    # Letters, digits, underscore and hyphen ONLY. A dot is dropped as well:
-    # without a separator a run of dots cannot traverse anywhere, but a folder
-    # named with ".." in it is a thing someone will later read as dangerous and
-    # have to reason about, and a name nobody has to reason about is better.
-    return "__" + re.sub(r"[^A-Za-z0-9_-]", "", tag)[:40]
-
-
-def unit_paths(tid, vkey, idx):
-    ad = os.path.join(LIB_DIR, tid, "audio", vkey + unit_seat(vkey))
-    os.makedirs(ad, exist_ok=True)
-    base = os.path.join(ad, "s%04d" % idx)
-    return base + ".mp3", base + ".tok.json"
-
 def text_payload(tid):
     """Everything the front end needs to render and play a text.
 
@@ -1300,2581 +1194,13 @@ def text_payload(tid):
             "spoken": text, "spans": [[a, b] for a, b in units]}
 
 
-# ---------- align edge-tts word timings to exact character ranges ----------
-_TOKEN_RE = re.compile(r"\S+")
-
-def _norm(s):
-    """alnum-only, lowercased, accents folded — for matching spoken words to
-    the visible text even when the voice normalises punctuation/case."""
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return "".join(c.lower() for c in s if c.isalnum())
-
-def align_tokens(sentence, bounds, total=None):
-    """Return [{s,e,t,e_t}] — for every visible word run in `sentence`, its start
-    and end character offsets, the start time `t` (seconds) and the end time
-    `e_t` (when the highlight should leave it). Times come from edge-tts word
-    boundaries where they can be matched; everywhere else they are interpolated
-    so the sweep is always monotonic, always spans the whole clip, and NEVER
-    collapses onto a single word.
-
-    `total` is the clip duration in seconds when known; it anchors the tail so
-    the last word un-highlights at the right moment.
-
-    The critical robustness rule: if matching fails for some or all words (the
-    voice expanded numbers, spelled an acronym, read symbols, or simply emitted
-    odd boundaries), we still hand back a left-to-right spread proportional to
-    each word's length, instead of dumping every word at t=0 (which used to make
-    the highlight stick to the last word for the whole sentence)."""
-    tokens = [(m.start(), m.end()) for m in _TOKEN_RE.finditer(sentence)]
-    # `w` IS NOT DECORATION. Layer 2 (Whisper) is handed this token list and
-    # nothing else, and it has to map what the recogniser heard onto what is
-    # on the screen. Without the word itself every entry normalises to the
-    # empty string, every comparison in wt_align scores the same, and
-    # Needleman-Wunsch degenerates into a straight diagonal — which is not
-    # "roughly right", it is off by one: measured here, eight visible words
-    # aligned to heard[1..8] instead of heard[0..7], so the highlight ran a
-    # whole word ahead for the entire sentence while reporting 80 ms accuracy.
-    out = [{"s": a, "e": b, "w": sentence[a:b], "t": None, "d": None}
-           for (a, b) in tokens]
-    n = len(tokens)
-    if not n:
-        return []
-    bn = [(_norm(x["w"]), x["t"], x.get("d", 0.0)) for x in bounds]
-    bn = [(w, t, d) for (w, t, d) in bn if w]
-    bi, nB = 0, len(bn)
-    for ti, (a, b) in enumerate(tokens):
-        tok = _norm(sentence[a:b])
-        if not tok:
-            continue                       # pure punctuation: interpolate later
-        start_bi = bi
-        guard = 0
-        found = False                      # skip stray boundaries to resync
-        while bi < nB and guard < 6:
-            bw = bn[bi][0]
-            if tok.startswith(bw) or bw.startswith(tok) or bw == tok:
-                found = True; break
-            bi += 1; guard += 1
-        if not found:                      # no boundary for this word: leave it
-            bi = start_bi                  # for interpolation, don't consume any
-            continue
-        out[ti]["t"] = bn[bi][1]           # exact engine start time
-        last_t, last_d = bn[bi][1], bn[bi][2]
-        acc = ""                           # consume boundaries that build it up
-        while bi < nB:
-            acc += bn[bi][0]
-            last_t, last_d = bn[bi][1], bn[bi][2]
-            bi += 1
-            if acc == tok or not tok.startswith(acc):
-                break
-        out[ti]["d"] = last_t + last_d     # spoken end of this word
-
-    known = [(i, o["t"]) for i, o in enumerate(out) if o["t"] is not None]
-
-    # widths used to spread any words we could not time directly
-    widths = [max(1, b - a) for (a, b) in tokens]
-
-    if not known:
-        # NOTHING matched: spread proportionally across the whole clip so the
-        # highlight still travels word by word instead of freezing on the last.
-        span = total if (total and total > 0.1) else (0.32 * n)
-        acc = 0.0
-        wsum = float(sum(widths))
-        for i, w in enumerate(widths):
-            out[i]["t"] = span * (acc / wsum)
-            acc += w
-            out[i]["d"] = span * (acc / wsum)
-        return out
-
-    # fill before the first known time, holding it steady
-    fi, ft = known[0]
-    for i in range(fi):
-        out[i]["t"] = ft
-    # interpolate gaps between known anchors, weighting by word width so long
-    # words get proportionally more time than short ones
-    for (i0, t0), (i1, t1) in zip(known, known[1:]):
-        gap = i1 - i0
-        if gap <= 1:
-            continue
-        seg = widths[i0 + 1:i1]
-        ws = float(sum(seg)) or 1.0
-        acc = 0.0
-        for k, j in enumerate(range(i0 + 1, i1)):
-            acc += seg[k]
-            out[j]["t"] = t0 + (t1 - t0) * (acc / ws) - (t1 - t0) * (seg[k] / ws)
-    # fill after the last known time, spreading toward the clip end
-    li, lt = known[-1]
-    tail_end = total if (total and total > lt + 0.05) else lt + 0.45 * (n - li)
-    rest = list(range(li + 1, n))
-    if rest:
-        seg = [widths[j] for j in rest]
-        ws = float(sum(seg)) or 1.0
-        acc = 0.0
-        for k, j in enumerate(rest):
-            out[j]["t"] = lt + (tail_end - lt) * (acc / ws)
-            acc += seg[k]
-
-    # enforce non-decreasing start times
-    prev = 0.0
-    for o in out:
-        if o["t"] is None or o["t"] < prev:
-            o["t"] = prev
-        prev = o["t"]
-    # derive a sensible end time for every word: it ends when the next begins,
-    # and the last word ends at the clip end (or just after its own start)
-    for i in range(n):
-        nxt = out[i + 1]["t"] if i + 1 < n else (
-            total if (total and total > out[i]["t"]) else out[i]["t"] + 0.4)
-        if out[i]["d"] is None or out[i]["d"] <= out[i]["t"] or out[i]["d"] > nxt:
-            out[i]["d"] = nxt
-        if out[i]["d"] <= out[i]["t"]:     # never zero-length: hold to next word
-            out[i]["d"] = nxt
-    return out
-
-# ---------- waveform alignment (the v11 engine) ----------
-# Edge-tts reports word times on ITS OWN clock, which is not the clock of the
-# final mp3: the encoder pads the start, the voice pads pauses, and the two
-# drift apart. Caption tools like DaVinci stay glued to speech because they
-# LISTEN to the finished audio. This engine does the same on a phone budget:
-# it decodes each little clip to raw samples with ffmpeg, measures where speech
-# energy actually starts, ends, and rises after every pause, then re-anchors
-# and snaps the engine's word times onto that real waveform. The result is
-# per-word timing measured from the very audio that will be played.
-
-_FFMPEG = shutil.which("ffmpeg")
-
-_ENV_SR = 16000         # decode rate: Nyquist 8 kHz, so fricatives are visible
-_ENV_HOP_MS = 5         # one envelope frame every 5 ms
-_ENV_WIN_MS = 20        # each frame measures a 20 ms window (frames overlap)
-
-try:
-    import numpy as _np
-except Exception:
-    _np = None
-
-def _win_rms(sq, n_hop, n_win, count):
-    """RMS of every overlapping window from a prefix sum of squares: the
-    window cost is O(1), so overlapping frames are free."""
-    out = []
-    for k in range(count):
-        a = k * n_hop
-        out.append(((sq[a + n_win] - sq[a]) / n_win) ** 0.5)
-    return out
-
-def _pcm_env(mp3_path):
-    """Decode the mp3 to mono 16 kHz and return (env, hi, dur).
-
-    `env` is the broadband RMS of a 20 ms window taken every 5 ms. `hi` is the
-    same measurement on a pre-emphasised copy of the signal (y[n]-0.97*y[n-1]),
-    which lifts fricatives and plosive bursts -- s, f, sh, th, t, k -- far above
-    the noise floor.
-
-    Why two bands. A word does not begin at its loudest point. `Sunce` begins
-    at the s, `she` at the sh, `first` at the f. Those consonants carry real
-    energy but almost none of it is low frequency, so on a broadband envelope
-    alone they are nearly invisible and the word looks like it starts at the
-    vowel, up to 150 ms late. `hi` sees them. Returns (None, None, 0.0) if
-    ffmpeg is missing or the clip is unusable."""
-    if not _FFMPEG:
-        return None, None, 0.0
-    try:
-        p = subprocess.run(
-            [_FFMPEG, "-v", "quiet", "-i", mp3_path,
-             "-ac", "1", "-ar", str(_ENV_SR), "-f", "s16le", "-"],
-            capture_output=True, timeout=90)
-        raw = p.stdout
-    except Exception:
-        return None, None, 0.0
-    if not raw or len(raw) < _ENV_SR // 5:       # under 0.1 s: not usable
-        return None, None, 0.0
-
-    n_hop = _ENV_SR * _ENV_HOP_MS // 1000        # 80 samples
-    n_win = _ENV_SR * _ENV_WIN_MS // 1000        # 320 samples
-
-    if _np is not None:
-        a = _np.frombuffer(raw[:len(raw) // 2 * 2], dtype="<i2").astype(_np.float64)
-        dur = len(a) / float(_ENV_SR)
-        count = (len(a) - n_win) // n_hop + 1
-        if count < 4:
-            return None, None, dur
-        pre = _np.empty_like(a)
-        pre[0] = a[0]
-        pre[1:] = a[1:] - 0.97 * a[:-1]
-        idx = _np.arange(count) * n_hop
-        bands = []
-        for sig in (a, pre):
-            sq = _np.concatenate(([0.0], _np.cumsum(sig * sig)))
-            bands.append(_np.sqrt((sq[idx + n_win] - sq[idx]) / n_win).tolist())
-        return bands[0], bands[1], dur
-
-    import array
-    a = array.array("h")
-    a.frombytes(raw[:len(raw) // 2 * 2])
-    dur = len(a) / float(_ENV_SR)
-    count = (len(a) - n_win) // n_hop + 1
-    if count < 4:
-        return None, None, dur
-    n = len(a)
-    sq = [0.0] * (n + 1)
-    sqp = [0.0] * (n + 1)
-    prev = 0
-    t1 = t2 = 0.0
-    for i in range(n):
-        v = a[i]
-        t1 += float(v) * v
-        sq[i + 1] = t1
-        d = v - 0.97 * prev
-        prev = v
-        t2 += d * d
-        sqp[i + 1] = t2
-    return (_win_rms(sq, n_hop, n_win, count),
-            _win_rms(sqp, n_hop, n_win, count), dur)
-
-def _levels(env):
-    """Noise floor, speech peak and dynamic range, measured from the clip
-    itself. Thresholds taken from the floor upward survive a clip with one
-    shouted word in it, which a plain fraction-of-peak threshold does not:
-    there, every quiet word falls under the bar and stops being detected."""
-    s = sorted(env)
-    floor = s[int(len(s) * 0.05)]
-    peak = s[int(len(s) * 0.97)]
-    if peak <= floor:
-        peak = s[-1]
-    return floor, peak, max(peak - floor, 1e-9)
-
-def _speech_span(env, hi, W):
-    """First and last sustained speech in seconds, taken from whichever band
-    shows it first, so a clip that opens on a fricative is not clipped off."""
-    f1, p1, s1 = _levels(env)
-    f2, p2, s2 = _levels(hi)
-    thr1, thr2 = f1 + s1 * 0.10, f2 + s2 * 0.10
-    onset = None
-    for i in range(len(env) - 3):
-        if ((env[i] > thr1 and env[i + 1] > thr1 and env[i + 2] > thr1) or
-                (hi[i] > thr2 and hi[i + 1] > thr2 and hi[i + 2] > thr2)):
-            onset = i * W
-            break
-    last = None
-    for i in range(len(env) - 1, 0, -1):
-        if ((env[i] > thr1 and env[i - 1] > thr1) or
-                (hi[i] > thr2 and hi[i - 1] > thr2)):
-            last = (i + 1) * W
-            break
-    return onset, last
-
-# ---------- the quiet between words (v26) ----------
-# Word gap never re-synthesises anything. It changes how the player crosses the
-# quiet the voice ALREADY leaves between one word and the next, so that quiet
-# has to be measured once and shipped alongside the word times.
-#
-# A frame counts as quiet only when BOTH bands are down. The broadband envelope
-# alone calls a fricative tail silence, and cutting there eats the s off the end
-# of a word. Each run is then pulled in by a guard at both ends, so an edit made
-# inside it can never reach a consonant, and a run that does not survive the
-# guard was never a pause between words in the first place.
-_SIL_THR = 0.06        # of the clip's own dynamic range, measured from the floor
-_SIL_MIN_MS = 70       # anything shorter is inside a word, not between two
-_SIL_GUARD_MS = 18     # untouchable margin kept at each end of every run
-
-def silence_runs(env, hi, W, onset, last):
-    """Quiet stretches strictly between the first and last speech, in seconds."""
-    if not env or not hi:
-        return []
-    f1, p1, s1 = _levels(env)
-    f2, p2, s2 = _levels(hi)
-    thr1, thr2 = f1 + s1 * _SIL_THR, f2 + s2 * _SIL_THR
-    n = min(len(env), len(hi))
-    raw, i = [], 0
-    while i < n:
-        if env[i] <= thr1 and hi[i] <= thr2:
-            j = i
-            while j < n and env[j] <= thr1 and hi[j] <= thr2:
-                j += 1
-            raw.append((i * W, j * W))
-            i = j
-        else:
-            i += 1
-    lo = onset if onset is not None else 0.0
-    hg = last if last is not None else 1e9
-    g = _SIL_GUARD_MS / 1000.0
-    out = []
-    for (a, b) in raw:
-        a, b = max(a, lo) + g, min(b, hg) - g
-        if b - a >= _SIL_MIN_MS / 1000.0:
-            out.append([round(a, 3), round(b, 3)])
-    return out
-
-def measure_silence(mp3_path):
-    """The silence map for one clip, or [] if it cannot be measured."""
-    env, hi, dur = _pcm_env(mp3_path)
-    if not env or not hi or dur <= 0.2:
-        return []
-    W = _ENV_HOP_MS / 1000.0
-    onset, last = _speech_span(env, hi, W)
-    return silence_runs(env, hi, W, onset, last)
-
-_MIN_PAUSE_MS = 90   # a rise only anchors a word if this much real quiet led in
-_BACKTRACK_MS = 220  # never walk an onset back further than this
-
-def _rise_points(env, hi, W):
-    """Audible starts of words or word groups, each backtracked to its true
-    onset.
-
-    Detection stays deliberately strict: the energy must climb clear of the
-    floor after a real pause and must stay up afterwards, so plosives inside a
-    word, clicks and breaths do not invent word starts. But detection fires on
-    the unambiguous, loud part of the word, which is usually the vowel, and
-    that is not where the word begins. So every detection is then walked back
-    down its own energy slope to the foot of the rise, the point where the
-    sound actually left the noise floor. The strictness decides *whether* there
-    is a word here; the backtrack decides *when* it started. Measured against
-    hand-checked onsets this removes about 50 ms of systematic lateness, and
-    around 150 ms on words that open with s, sh or f."""
-    f1, p1, s1 = _levels(env)
-    f2, p2, s2 = _levels(hi)
-    thr1, low1 = f1 + s1 * 0.10, f1 + s1 * 0.04
-    thr2, low2 = f2 + s2 * 0.10, f2 + s2 * 0.04
-    gap = int(_MIN_PAUSE_MS / (W * 1000.0))
-    look = max(3, int(50 / (W * 1000.0)))
-    back = int(_BACKTRACK_MS / (W * 1000.0))
-    need = look * 0.6
-    rises = []
-    quiet = 10 ** 6                    # treat the file start as a long pause
-    n = len(env)
-    for i in range(n):
-        loud = env[i] > thr1 or hi[i] > thr2
-        if env[i] < low1 and hi[i] < low2:
-            quiet += 1
-            continue
-        if loud and quiet >= gap:
-            hits = 0
-            for k in range(i, min(i + look, n)):
-                if env[k] > thr1 * 0.7 or hi[k] > thr2 * 0.7:
-                    hits += 1
-            if hits >= need:
-                j = i
-                stop = max(0, i - back)
-                while j > stop:
-                    q = j - 1
-                    if env[q] < low1 and hi[q] < low2:
-                        break                      # reached the silence
-                    if env[q] > env[j] and hi[q] > hi[j]:
-                        break                      # reached a local minimum
-                    j = q
-                rises.append(j * W)
-        if loud:
-            quiet = 0
-    out = []                            # collapse feet that backtracked together
-    for r in rises:
-        if not out or r > out[-1] + 0.03:
-            out.append(r)
-    return out
-
-_ANCHOR_SKIP = 0.35   # price of declaring a detected rise "not a word"
-_ANCHOR_CAP = 0.50    # a word/rise pair further apart than this is junk
-
-def _match_anchors(word_ts, rises):
-    """Assign audible rises to word starts, in order, so the TOTAL
-    disagreement is smallest (dynamic programming, the same idea real forced
-    aligners use). Not every rise is a word and not every word has a rise:
-    words inside a continuous phrase have no onset of their own. So the
-    alignment may skip either side at a cost. Greedy nearest-matching cannot
-    do this; the global view can.
-
-    `_ANCHOR_SKIP` is the important number. Once onsets are backtracked they
-    are trustworthy, so throwing one away has to be expensive; at the old
-    price of 0.18 the solver would rather discard a real onset than accept a
-    word the engine had placed 0.4 s off, which is exactly the case where the
-    measurement was needed most. Raising it to 0.35 cut alignment error by
-    two thirds on the test corpus. Returns [(word_index, rise_time)]."""
-    n, m = len(word_ts), len(rises)
-    if not n or not m:
-        return []
-    SKIP = _ANCHOR_SKIP
-    CAP = _ANCHOR_CAP
-    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
-    for j in range(1, m + 1):
-        dp[j][0] = dp[j - 1][0] + SKIP
-    for j in range(1, m + 1):
-        for i in range(1, n + 1):
-            best = dp[j][i - 1]                       # word i has no rise
-            c = dp[j - 1][i] + SKIP                   # rise j is not a word
-            if c < best:
-                best = c
-            pair = abs(word_ts[i - 1] - rises[j - 1])
-            if pair <= CAP:
-                c = dp[j - 1][i - 1] + pair           # rise j starts word i
-                if c < best:
-                    best = c
-            dp[j][i] = best
-    out = []
-    j, i = m, n
-    while j > 0 and i > 0:
-        pair = abs(word_ts[i - 1] - rises[j - 1])
-        if pair <= CAP and abs(dp[j][i] - (dp[j - 1][i - 1] + pair)) < 1e-9:
-            out.append((i - 1, rises[j - 1]))
-            j -= 1
-            i -= 1
-        elif abs(dp[j][i] - (dp[j - 1][i] + SKIP)) < 1e-9:
-            j -= 1
-        else:
-            i -= 1
-    out.reverse()
-    return out
-
-def refine_tokens(mp3_path, tokens):
-    """Re-anchor word times onto the real decoded waveform of `mp3_path`.
-    Three passes, like a caption tool: (1) stretch the whole engine timeline so
-    first and last speech land where the audio really starts and ends, (2) pin
-    every audible onset to the word it belongs to and warp the words in between
-    proportionally, (3) tidy so every word holds until the next begins. Returns
-    (tokens, dur, changed); on any trouble the original tokens come back
-    untouched."""
-    if not tokens:
-        return tokens, 0.0, False
-    env, hi, dur = _pcm_env(mp3_path)
-    if not env or not hi or dur <= 0.2:
-        return tokens, dur if dur else 0.0, False
-    W = _ENV_HOP_MS / 1000.0
-    onset, last = _speech_span(env, hi, W)
-    if onset is None or last is None or last - onset < 0.15:
-        return tokens, dur, False
-
-    t0 = float(tokens[0].get("t", 0.0))
-    t1 = max(float(t.get("d", t.get("t", 0.0))) for t in tokens)
-    if t1 - t0 < 0.05:
-        return tokens, dur, False
-
-    # 1) affine re-anchor: first word -> measured speech onset, last word end
-    #    -> measured speech end. Kills constant lag and overall drift.
-    a = (last - onset) / (t1 - t0)
-    if not (0.5 < a < 2.0):
-        a = 1.0
-    b = onset - a * t0
-    ref = []
-    for t in tokens:
-        nt = a * float(t.get("t", 0.0)) + b
-        nd = a * float(t.get("d", t.get("t", 0.0))) + b
-        ref.append({"s": t.get("s", 0), "e": t.get("e", 0),
-                    "w": t.get("w", ""), "t": nt, "d": nd})
-
-    # 2) anchor warp: every audible onset is the true start of a word (or
-    #    phrase). A global order-keeping match decides which word each onset
-    #    belongs to, then all times are warped piecewise-linearly so those
-    #    words land exactly on their onsets and everything between stretches
-    #    proportionally with them.
-    rises = _rise_points(env, hi, W)
-    word_ts = [w["t"] for w in ref]
-    pairs = _match_anchors(word_ts, rises)
-    anchors = [(word_ts[i], r) for (i, r) in pairs]
-    anchors.append((max(ref[-1]["d"], anchors[-1][0] + 0.01 if anchors else 0),
-                    min(last, dur)))
-    clean = []
-    for (x, y) in anchors:
-        if not clean or (x > clean[-1][0] + 1e-3 and y > clean[-1][1] + 1e-3):
-            clean.append((x, y))
-    if len(clean) >= 2:
-        def warp(x):
-            if x <= clean[0][0]:
-                return clean[0][1] + (x - clean[0][0])
-            for (x0, y0), (x1, y1) in zip(clean, clean[1:]):
-                if x <= x1:
-                    return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
-            xN, yN = clean[-1]
-            return yN + (x - xN)
-        for w in ref:
-            w["t"] = warp(w["t"])
-            w["d"] = warp(w["d"])
-
-    # 3) tidy: strictly increasing starts, each word holds until the next
-    #    begins, never past the real clip end, never zero length.
-    prev = -1.0
-    for w in ref:
-        if w["t"] <= prev:
-            w["t"] = prev + 0.01
-        prev = w["t"]
-    for i, w in enumerate(ref):
-        nxt = ref[i + 1]["t"] if i + 1 < len(ref) else min(last + 0.05, dur)
-        if w["d"] <= w["t"] or w["d"] > nxt:
-            w["d"] = nxt
-        if w["d"] <= w["t"]:
-            w["d"] = w["t"] + 0.05
-        w["t"] = round(w["t"], 3)
-        w["d"] = round(w["d"], 3)
-    return ref, dur, True
-
-def refine_unit_json(mp3_path, json_path):
-    """Upgrade a cached unit's timing file in place with waveform-measured
-    times, once. Old cached clips synthesized before v11 get repaired the
-    first time they are touched, with no re-synthesis."""
-    try:
-        tok = json.load(open(json_path, encoding="utf-8"))
-    except Exception:
-        return
-    # v26: a clip cached before word gap existed has no silence map. Measure it
-    # once, here, and write it back. Deliberately ABOVE the early return below,
-    # because a "pcm2" clip is fully timed and would otherwise never get one,
-    # and deliberately not an engine bump, because nothing about the word times
-    # has changed and re-measuring every cached clip would cost far more.
-    # A clip whisper-timed before the end-time fix carries `d` as a duration.
-    # It is recognisable without ambiguity — an end time is never smaller than
-    # its own start — and the repair is arithmetic, so it costs nothing and
-    # asks nobody. Done above the early return, because a whisper clip now
-    # returns there and would otherwise never be repaired.
-    if tok.get("engine") == "whisper":
-        fixed = False
-        for t in (tok.get("tokens") or []):
-            try:
-                if t.get("d") is not None and float(t["d"]) < float(t["t"]):
-                    t["d"] = round(float(t["t"]) + float(t["d"]), 3)
-                    fixed = True
-            except Exception:
-                pass
-        if fixed:
-            try:
-                json.dump(tok, open(json_path, "w", encoding="utf-8"),
-                          ensure_ascii=False)
-            except Exception:
-                pass
-    if "sil" not in tok:
-        tok["sil"] = measure_silence(mp3_path)
-        try:
-            json.dump(tok, open(json_path, "w", encoding="utf-8"),
-                      ensure_ascii=False)
-        except Exception:
-            pass
-    # "pcm2" is the v23 two-band backtracked engine. Clips measured by the
-    # older "pcm" engine are re-measured exactly once, here, on first touch and
-    # without re-synthesising anything; after that this returns immediately, so
-    # a cache hit never decodes audio twice.
-    # A Speechify clip is already timed from its own speech marks. Never
-    # re-measure it: the marks are truer than anything a decode can infer.
-    # "whisper" BELONGS IN THIS LIST AND WAS MISSING FROM IT.
-    #
-    # Layer 2 measures a clip at about 80 ms and stamps it "whisper". This
-    # function then met that stamp, did not recognise it, and ran the waveform
-    # refinement over it — which measures 329 ms, is the WORST of the three
-    # methods, and is documented twenty lines above as buying nothing. The
-    # clip came out stamped "pcm2", and because wt_apply had already written
-    # wt_tried it could never be re-timed. So the good timing was destroyed on
-    # the SECOND play of a sentence and never came back.
-    #
-    # Found in the cache, not in the code: 205 of the 459 clips that had ever
-    # been whisper-timed were sitting there stamped pcm2 with wt_tried set.
-    if tok.get("engine") in ("pcm2", "edge2", "whisper",
-                             "speechify", "speechify-pcm"):
-        return
-    tokens = tok.get("tokens") or []
-    ref, dur, changed = refine_tokens(mp3_path, tokens)
-    tok["engine"] = "pcm2" if changed else "edge2"
-    if changed:
-        tok["tokens"] = ref
-        if dur > 0:
-            tok["total"] = round(dur, 3)
-    try:
-        json.dump(tok, open(json_path, "w", encoding="utf-8"),
-                  ensure_ascii=False)
-    except Exception:
-        pass
-
-# ---------- speech ----------
-def _communicate(edge_tts, text, voice):
-    """Build an edge-tts Communicate that really emits WordBoundary events.
-
-    edge-tts 7.x changed the default boundary type from WordBoundary to
-    SentenceBoundary. Constructing it the old way on a current install returns
-    no word events at all, which silently drops the whole app onto the
-    proportional fallback in align_tokens: words spread evenly across the clip
-    rather than measured. Ask for WordBoundary explicitly, and fall back for
-    older versions that do not take the keyword."""
-    try:
-        return edge_tts.Communicate(text, voice, boundary="WordBoundary")
-    except TypeError:
-        return edge_tts.Communicate(text, voice)
-
-def synth_unit(text, voice, mp3_path, json_path):
-    try:
-        import edge_tts
-    except Exception:
-        return "edge-tts not installed"
-
-    async def go():
-        bounds = []
-        com = _communicate(edge_tts, text, voice)
-        with open(mp3_path + ".part", "wb") as f:
-            async for ch in com.stream():
-                if ch["type"] == "audio":
-                    f.write(ch["data"])
-                elif ch["type"] == "WordBoundary":
-                    bounds.append({"t": ch["offset"] / 1e7,
-                                   "d": ch["duration"] / 1e7, "w": ch["text"]})
-        return bounds
-    loop = asyncio.new_event_loop()
-    try:
-        bounds = loop.run_until_complete(go())
-    except Exception as e:
-        try:
-            os.remove(mp3_path + ".part")
-        except Exception:
-            pass
-        edge_refused(e)
-        return "TTS failed: %s" % e
-    finally:
-        loop.close()
-    try:
-        if not os.path.getsize(mp3_path + ".part"):
-            return "no audio"
-    except Exception:
-        return "no audio"
-    os.replace(mp3_path + ".part", mp3_path)
-    # best estimate of the clip length: end of the last timed word. This anchors
-    # the highlight sweep so the final word releases at the right moment.
-    total = 0.0
-    for b in bounds:
-        end = b.get("t", 0.0) + b.get("d", 0.0)
-        if end > total:
-            total = end
-    tokens = align_tokens(text, bounds, total or None)
-    engine = "edge2"
-    # THE WAVEFORM REFINEMENT IS NOT RUN WHEN THE ENGINE GAVE US MARKS.
-    #
-    # Measured here, in this repository, against Speechify's exact speech
-    # marks as ground truth (80 words, 6 sentences):
-    #
-    #     proportional   mean 297 ms   median 204 ms   19% within 50 ms
-    #     pcm2           mean 329 ms   median 215 ms   10% within 50 ms
-    #     whisper        mean  80 ms   median  44 ms   56% within 50 ms
-    #
-    # and on Edge audio with Whisper as the yardstick (53 words):
-    #
-    #     edge marks           mean 214 ms   median 87 ms
-    #     edge marks + pcm2    mean 217 ms   median 92 ms
-    #
-    # The refinement costs a full waveform analysis per sentence and buys
-    # nothing: three milliseconds worse on Edge marks, and worse than plain
-    # proportional timing when it starts from a flat guess. This reproduces
-    # independently what MAHA_TRANSCRIBE_STREAMLIT measured (88 ms against 89
-    # ms unrefined) and explains itself: there is no acoustic gap at a word
-    # boundary to snap to, because speech does not stop between words.
-    #
-    # It is kept for the case it was actually built for, a clip with NO marks
-    # at all, where something is better than nothing.
-    if not bounds:
-        ref, dur, changed = refine_tokens(mp3_path, tokens)
-        if changed:
-            tokens = ref
-            engine = "pcm2"
-            if dur > 0:
-                total = dur
-    json.dump({"tokens": tokens, "bounds": bounds, "total": total,
-               "engine": engine, "sil": measure_silence(mp3_path)},
-              open(json_path, "w", encoding="utf-8"), ensure_ascii=False)
-    return ""
-
-def export_dir():
-    cands = [os.path.join(HOME, "storage", "downloads"),
-             os.path.join(HOME, "Downloads"),
-             os.path.join(HOME, "downloads")]
-    base = next((d for d in cands if os.path.isdir(d)), None)
-    if base is None:
-        base = os.path.join(HOME, "Downloads")
-    d = os.path.join(base, "MA Reader Audio")
-    os.makedirs(d, exist_ok=True)
-    return d
-
-# ---------- Speechify: the second engine ----------
-# Edge and Speechify are two ways of turning the same sentence into the same
-# kind of clip. Everything downstream - the per-sentence cache, the silence
-# map the word pause rides on, the offline export - is identical. Two things
-# differ, and both were confirmed against the live API rather than assumed:
-#
-#   1. Edge is free and keyless. Speechify is keyed, so the ring below exists.
-#   2. Edge reports word times its own engine invented, which is why every Edge
-#      clip is decoded afterwards and every word re-pinned to the waveform.
-#      Speechify returns speech marks whose character offsets land exactly on
-#      the text it was given - verified character-for-character - and whose
-#      times are measured from the audio it just made. So on Speechify the
-#      highlight needs no guessing at all.
-#
-# THE RING, AND WHY IT IS LAZY
-#
-# The obvious ring tests every key at startup and picks a winner. That is a
-# waste: with twenty keys it spends twenty round trips to learn something it
-# could have learned by simply trying. So this ring never tests speculatively.
-# It takes the first key that is not already known to be dead and just uses it.
-# Only when a real request comes back 401 or 403 is that key condemned - marked
-# dead on disk, permanently - and the ring rolls forward to the next one and
-# retries the same sentence. Steady state costs zero extra requests.
-#
-# A condemned key stays condemned across restarts, so a dead key is paid for
-# exactly once, ever. The Settings sheet lists them and offers two ways out:
-# Retry, which clears the mark in case the account was only suspended, and
-# Remove, which strikes the key from the file for good.
-#
-# 429 is never condemnation. A throttled key is valid, so it is stood down for
-# a few minutes and tried again later rather than thrown away, and a network
-# failure is never blamed on the key at all.
-SP_API = "https://api.sws.speechify.com"
-SPEECHIFY_KEY_FILE = os.path.join(WEB_DIR, "speechify_api.txt")
-SP_CACHE_FILE = os.path.join(WEB_DIR, "speechify_voices.json")
-# The cache is derived data, and its SHAPE changed when the picker went from
-# holding four voices to holding the whole catalogue. A cache written by the
-# older code is still perfectly readable by the newer code, which is exactly
-# the problem: it hands back four voices and the app believes there is only
-# one page. Version it, and treat any other version as if it were not there.
-SP_CACHE_V = 2
-SP_FAIL_FILE = os.path.join(WEB_DIR, "speechify_failed.json")
-SP_USE_FILE = os.path.join(WEB_DIR, "speechify_usage.json")
-
-# Telling a key from a label in a shared key file, WITHOUT ever throwing a key
-# away for its shape.
-#
-# Two mistakes are possible and only one of them is recoverable. Testing a
-# label costs one wasted request. Discarding a real key because a provider
-# quietly changed its format costs the key, silently, with nothing on screen
-# to say so. Google has already done exactly that once, moving Gemini keys
-# from AIza to AQ.
-#
-# So shape only RANKS. Anything on its own line, long enough and with no
-# spaces in it, is a candidate. Ones that look like Speechify keys are tried
-# first; the rest are tried after, and are never condemned to the dead list
-# when they fail, because a long word in a notes file is not a dead key.
-SP_KEY_RE = re.compile(r"^sk_[A-Za-z0-9_\-]{20,}$")
-SP_MAYBE_RE = re.compile(r"^[A-Za-z0-9_\-\.]{20,}$")
-
-# Speechify has no Croatian and no other Slavic voice, checked rather than
-# guessed, so this engine is English and offers exactly the two accents.
-SP_ACCENTS = [
-    {"key": "uk", "label": "English (UK)", "locale": "en-GB"},
-    {"key": "us", "label": "English (US)", "locale": "en-US"},
-]
-SP_ACCENT_KEYS = [a["key"] for a in SP_ACCENTS]
-
-# The picker at the top of the reader has room for four buttons and not one
-# more. But the catalogue holds 33 UK and 84 US voices and there is no way to
-# know from a name whether you will like a voice, so the four buttons are a
-# WINDOW onto the whole list rather than the whole list itself: the front end
-# pages through it four at a time. Everything here is about the ORDER those
-# pages arrive in, so the ones worth hearing first come first.
-#
-# The order is taken from Speechify's own documentation rather than invented.
-# It names a curated set for new integrations, and separately calls four
-# voices popular. Those go first, then everything else alphabetically.
-SP_CURATED = ["beatrice", "dominic", "edmund", "geffen",
-              "harper", "hugh", "imogen", "wyatt"]
-SP_POPULAR = ["george", "henry", "carly", "sabrina"]
-SP_PER_SET = 4                # four buttons, and no room for a fifth
-SP_PER_SEX = 2                # so each page is two female and two male
-SP_MODEL = "simba-english"
-
-
-# ===========================================================================
-# GROQ
-#
-# Used for one job only: deciding whether a text is English. Everything that
-# is not English is Croatian, because those are the only two languages this
-# app reads. One question, one word back.
-#
-# THE USER AGENT IS NOT OPTIONAL. api.groq.com sits behind Cloudflare, which
-# blocks Python's default "Python-urllib/3.x" and answers 403 with "error
-# code: 1010" on EVERY endpoint including /models. That looks exactly like ten
-# dead keys and is not a key problem at all. Measured, not guessed.
-GROQ_API = "https://api.groq.com/openai/v1"
-GROQ_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-GROQ_KEYFILE = os.path.join(WEB_DIR, "groq_api.txt")
-GROQ_FAILED = os.path.join(WEB_DIR, "groq_failed.json")
-GROQ_STATE = os.path.join(WEB_DIR, "groq_model.json")
-
-# Preference order, measured on Baba's account 18.8.2026. compound-mini is
-# fastest and answers in one clean word; allam-2-7b is nearly as quick; the
-# gpt-oss pair put their thinking in a separate field and need token headroom;
-# qwen writes <think> aloud inside the content and must be stripped.
-# The app is NOT limited to this list: if Groq retires every one of them it
-# discovers what is on offer and tries whatever can hold a conversation.
-GROQ_PREFERRED = ["groq/compound-mini", "allam-2-7b", "openai/gpt-oss-20b",
-                  "groq/compound", "openai/gpt-oss-120b", "qwen/qwen3.6-27b"]
-# these cannot answer a question: speech in, speech out, or a safety filter
-GROQ_NOT_CHAT = ("whisper", "orpheus", "prompt-guard", "safeguard", "tts")
-
-_groq_i = 0
-_groq_err = ""
-_groq_rest = {}          # key fingerprint -> resting until (a 429 is not death)
-_groq_skip = set()       # weak candidates that failed: skipped, never gravestoned
-
-
-def _groq_fp(k):
-    return hashlib.sha256(k.encode("utf-8")).hexdigest()[:16]
-
-
-# Key recognition PORTED FROM Key_Tester/KeyParser.kt, which is itself ported
-# from TTT's MaKeys. It is Baba's established parser and this is a faithful
-# translation, not a fresh idea:
-#
-#   TOKEN LEVEL, NOT LINE LEVEL. Each line is split on separators, so quotes,
-#   commas, brackets and equals signs fall away by themselves and several keys
-#   can share a line. That is why a key pasted out of code works.
-#
-#   WHOLE TOKEN CLASSIFICATION, anchored. A gsk_ token is Groq and never a
-#   stray sk_ match inside a longer string.
-#
-#   A LONG KEY-LIKE TOKEN OF AN UNKNOWN SHAPE IS KEPT, not dropped, because
-#   providers rebrand key formats without notice. But it must look like a
-#   credential: 24 characters or more, from the credential alphabet, and
-#   carrying BOTH a letter and a digit. That one test is what rejects prose,
-#   an email address, a URL, a file path and a row of identical letters.
-#
-#   THE LINE ABOVE A KEY IS ITS LABEL, verbatim, when it is not itself a key
-#   line. That is how "Auroville community." names the key beneath it.
-_K_HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
-_K_GROQ = re.compile(r"^gsk_[0-9A-Za-z_-]{20,}$")
-_K_GOOGLE = re.compile(r"^(AQ\.[0-9A-Za-z._-]{20,}|AIza[0-9A-Za-z_-]{20,})$")
-_K_ANTHROPIC = re.compile(r"^sk-ant-[0-9A-Za-z_-]{20,}$")
-_K_OPENAI = re.compile(r"^sk-(?!ant-)[0-9A-Za-z_-]{20,}$")
-_K_SK_US = re.compile(r"^sk_[0-9A-Za-z_-]{16,}$")
-_K_LOOSE = re.compile(r"^[A-Za-z0-9._-]{24,220}$")
-_K_SEP = re.compile(r"[\s,;:\"'=|\[\](){}<>]+")
-
-
-def key_classify(tok):
-    """Which provider does this token belong to, or None if it is not a key."""
-    if not tok:
-        return None
-    if _K_ANTHROPIC.match(tok): return "anthropic"
-    if _K_GOOGLE.match(tok):    return "gemini"
-    if _K_GROQ.match(tok):      return "groq"
-    if _K_SK_US.match(tok):     return "speechify" if len(tok) >= 44 else "elevenlabs"
-    if _K_OPENAI.match(tok):    return "openai"
-    if _K_HEX32.match(tok):     return "assemblyai"
-    if _K_LOOSE.match(tok):
-        has_d = any(c.isdigit() for c in tok)
-        has_a = any(c.isalpha() for c in tok)
-        if has_d and has_a:
-            return "unknown"
-    return None
-
-
-def key_extract(text, want=None):
-    """Every key in the text, in order, each with the label line above it.
-
-    Returns a list of dicts: {key, provider, label}. De-duped by key, keeping
-    the first appearance and its label."""
-    lines = (text or "").split("\n")
-
-    def line_has_key(line):
-        for t in _K_SEP.split(line):
-            if key_classify(t.strip().strip(".-_")):
-                return True
-        return False
-
-    out, seen = [], set()
-    for i, line in enumerate(lines):
-        label = ""
-        if i > 0:
-            prev = lines[i - 1].strip()
-            if prev and not line_has_key(prev):
-                label = prev
-        for rawtok in _K_SEP.split(line):
-            t = rawtok.strip().strip(".-_")
-            if not t or t == "DELETED" or t in seen:
-                continue
-            pid = key_classify(t)
-            if not pid:
-                continue
-            if want and pid not in (want, "unknown"):
-                continue
-            seen.add(t)
-            out.append({"key": t, "provider": pid, "label": label})
-    return out
-
-
-def groq_entries():
-    """Groq candidates, strongest first. A gsk_ token is STRONG and a failure
-    on it means a dead key. An unknown token is WEAK: it is still tried, since
-    the next key format has not been invented yet, but a failure on it is
-    skipped for the session rather than carved into the gravestone list."""
-    try:
-        raw = open(GROQ_KEYFILE, encoding="utf-8", errors="replace").read()
-    except Exception:
-        return []
-    found = key_extract(raw, want="groq")
-    strong = [f for f in found if f["provider"] == "groq"]
-    weak = [f for f in found if f["provider"] != "groq"]
-    for f in strong: f["strong"] = True
-    for f in weak: f["strong"] = False
-    return strong + weak
-
-
-def groq_keys():
-    return [e["key"] for e in groq_entries()]
-
-
-def groq_dead():
-    try:
-        return set(json.load(open(GROQ_FAILED, encoding="utf-8")))
-    except Exception:
-        return set()
-
-
-def groq_condemn(key, reason):
-    d = groq_dead(); d.add(_groq_fp(key))
-    try:
-        tmp = GROQ_FAILED + ".part"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(sorted(d), f)
-        os.replace(tmp, GROQ_FAILED)
-    except Exception:
-        pass
-
-
-def groq_live():
-    dead = groq_dead(); now = time.time()
-    return [e for e in groq_entries()
-            if _groq_fp(e["key"]) not in dead
-            and e["key"] not in _groq_skip
-            and _groq_rest.get(_groq_fp(e["key"]), 0) < now]
-
-
-def groq_call(path, payload=None, timeout=45, tries=None):
-    """One request, carried by the ring. 401/403 condemns the key and the same
-    request is retried on the next. A 429 rests that key for five minutes and
-    moves on: rate limiting is not death."""
-    global _groq_i, _groq_err
-    live = groq_live()
-    if not live:
-        return None, ("every Groq key is resting or dead" if groq_entries()
-                      else "no Groq key")
-    tries = tries if tries is not None else min(len(live), 4)
-    last = "no Groq key"
-    for _ in range(tries):
-        live = groq_live()
-        if not live:
-            return None, last
-        ent = live[_groq_i % len(live)]
-        key = ent["key"]
-        try:
-            data = json.dumps(payload).encode("utf-8") if payload is not None else None
-            req = urllib.request.Request(GROQ_API + path, data=data)
-            req.add_header("Authorization", "Bearer " + key)
-            req.add_header("User-Agent", GROQ_UA)     # never remove this
-            if data is not None:
-                req.add_header("Content-Type", "application/json")
-            body = urllib.request.urlopen(req, timeout=timeout).read()
-            _groq_err = ""
-            return json.loads(body.decode("utf-8", "replace")), ""
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                txt = ""
-                try:
-                    txt = e.read()[:120].decode("utf-8", "replace")
-                except Exception:
-                    pass
-                if "1010" in txt or "cloudflare" in txt.lower():
-                    # the User-Agent was refused, not the key. Condemning here
-                    # would wipe the whole ring for a header mistake.
-                    last = "Groq refused the request shape, not the key"
-                elif ent.get("strong"):
-                    groq_condemn(key, "HTTP %d" % e.code)
-                    last = "a Groq key was rejected and marked dead"
-                else:
-                    # almost certainly a long word out of the file rather than
-                    # a credential. Skip it for the session; do not gravestone
-                    # something that was never a key.
-                    _groq_skip.add(key)
-                    last = "a token that was not a key was skipped"
-            elif e.code == 429:
-                _groq_rest[_groq_fp(key)] = time.time() + 300
-                last = "Groq is rate limiting; resting that key"
-            else:
-                last = "Groq HTTP %d" % e.code
-            _groq_i += 1
-        except Exception as e:
-            last = "Groq unreachable: %s" % str(e)[:60]
-            _groq_i += 1
-    _groq_err = last
-    return None, last
-
-
-
-
-# ===========================================================================
-# WORD TIMING, LAYER 2: WHISPER WORD TIMESTAMPS
-#
-# Ported from MAHA_TRANSCRIBE_STREAMLIT ttt/wordtimes.py. The method, its
-# measurements and the approaches that FAILED are written up in that repo's
-# docs/WORD_TIMINGS.md and are worth reading before changing anything here.
-# The counter-intuitive parts, so nobody rebuilds them:
-#
-#   * Speech has NO silence between words. Measured against exact engine
-#     marks, 99.2 per cent of inter-word intervals are exactly zero. Hunting
-#     for word boundaries in the amplitude envelope is hunting for something
-#     that is not there; it finds stop consonants instead.
-#   * Snapping anchors to low-energy frames afterwards measured 88 ms against
-#     89 ms unrefined. No improvement, and wider windows made it worse. This
-#     follows directly from the point above.
-#   * What works is a recogniser used purely as a MEASURING INSTRUMENT. The
-#     transcript is thrown away except as a key for alignment. Median error
-#     48 ms against 119 ms for proportional timing.
-#   * The hard part is not the timing, it is MAPPING what was heard onto what
-#     is on screen. Whisper writes "12%" where the text says "12 percent" and
-#     "1," where it says "One". That is a sequence alignment.
-#
-# THIS CODE NEVER RAISES. A highlight is a courtesy; the audio is the point.
-# Every failure falls through to the layer below.
-WT_MODEL = "whisper-large-v3-turbo"
-WT_ENDPOINT = "/audio/transcriptions"
-_WT_ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven",
-            "eight", "nine", "ten", "eleven", "twelve"]
-
-
-def wt_fetch(mp3_path, language=None, model=WT_MODEL, timeout=90):
-    """[{'word','start','end'}] from Groq, or None. Carried by the key ring.
-
-    response_format MUST be verbose_json and the granularity parameter MUST
-    be sent with its literal square brackets. With anything else the reply
-    arrives looking perfectly fine and carrying no timings at all.
-    """
-    try:
-        data = open(mp3_path, "rb").read()
-    except Exception:
-        return None
-    if not data:
-        return None
-
-    def one_call(key):
-        b = uuid.uuid4().hex
-        fields = {"model": model, "response_format": "verbose_json",
-                  "timestamp_granularities[]": "word"}
-        if language:
-            fields["language"] = language
-        body = b""
-        for k, v in fields.items():
-            body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\""
-                     "\r\n\r\n%s\r\n" % (b, k, v)).encode("utf-8")
-        body += ("--%s\r\nContent-Disposition: form-data; name=\"file\"; "
-                 "filename=\"audio.mp3\"\r\nContent-Type: "
-                 "application/octet-stream\r\n\r\n" % b).encode("utf-8")
-        body += data + b"\r\n" + ("--%s--\r\n" % b).encode("utf-8")
-        req = urllib.request.Request(GROQ_API + WT_ENDPOINT, data=body)
-        req.add_header("Authorization", "Bearer " + key)
-        req.add_header("User-Agent", GROQ_UA)       # never remove this
-        req.add_header("Content-Type",
-                       "multipart/form-data; boundary=%s" % b)
-        raw = urllib.request.urlopen(req, timeout=timeout).read()
-        return json.loads(raw.decode("utf-8", "replace"))
-
-    out = None
-    for ent in groq_live()[:3]:
-        try:
-            out = one_call(ent["key"])
-            break
-        except urllib.error.HTTPError as e:
-            txt = ""
-            try:
-                txt = e.read()[:120].decode("utf-8", "replace")
-            except Exception:
-                pass
-            if e.code in (401, 403) and not ("1010" in txt
-                                             or "cloudflare" in txt.lower()):
-                if ent.get("strong"):
-                    groq_condemn(ent["key"], "HTTP %d" % e.code)
-                else:
-                    _groq_skip.add(ent["key"])
-            elif e.code == 429:
-                _groq_rest[_groq_fp(ent["key"])] = time.time() + 300
-            continue
-        except Exception:
-            continue
-    if not out:
-        return None
-    words = out.get("words")
-    if not words:
-        return None
-    clean = []
-    for w in words:
-        try:
-            if w.get("start") is None:
-                continue
-            clean.append({"word": str(w.get("word", "")),
-                          "start": float(w["start"]),
-                          "end": float(w.get("end", w["start"]))})
-        except Exception:
-            continue
-    return clean or None
-
-
-def wt_norm(tok):
-    """See through the spelling differences that break the alignment.
-
-    Whisper writes digits where the text has words and the reverse, so
-    without this every numeral is a mismatch and drags the alignment out of
-    step for the rest of the sentence."""
-    t = re.sub(r"[^\w]", "", str(tok).lower(), flags=re.UNICODE)
-    if t.isdigit() and len(t) <= 2 and int(t) < len(_WT_ONES):
-        return _WT_ONES[int(t)]
-    return t
-
-
-def wt_align(heard, words):
-    """Needleman-Wunsch. Per displayed word, the heard index or None."""
-    n, m = len(words), len(heard)
-    if not n or not m:
-        return [None] * n
-    a = [wt_norm(w) for w in words]
-    b = [wt_norm(h.get("word", "")) for h in heard]
-    GAP = -1.0
-    sc = [[0.0] * (m + 1) for _ in range(n + 1)]
-    bk = [[0] * (m + 1) for _ in range(n + 1)]
-    for i in range(1, n + 1):
-        sc[i][0] = i * GAP; bk[i][0] = 1
-    for j in range(1, m + 1):
-        sc[0][j] = j * GAP; bk[0][j] = 2
-    for i in range(1, n + 1):
-        ai = a[i - 1]
-        for j in range(1, m + 1):
-            bj = b[j - 1]
-            if ai and ai == bj:
-                s = 2.0
-            elif ai and bj and (ai.startswith(bj) or bj.startswith(ai)):
-                s = 1.0                      # 'people' inside '3,500 people'
-            else:
-                s = -1.0
-            diag = sc[i - 1][j - 1] + s
-            up = sc[i - 1][j] + GAP
-            left = sc[i][j - 1] + GAP
-            best = diag if diag >= up and diag >= left else (
-                up if up >= left else left)
-            sc[i][j] = best
-            bk[i][j] = 0 if best == diag else (1 if best == up else 2)
-    out = [None] * n
-    i, j = n, m
-    while i > 0 and j > 0:
-        d = bk[i][j]
-        if d == 0:
-            out[i - 1] = j - 1; i -= 1; j -= 1
-        elif d == 1:
-            i -= 1
-        else:
-            j -= 1
-    return out
-
-
-def wt_times(heard, words, total=None):
-    """One (start, end) per displayed word, or None."""
-    if not heard or not words:
-        return None
-    idx = wt_align(heard, words)
-    if all(j is None for j in idx):
-        return None
-    starts = [None] * len(words)
-    for i, j in enumerate(idx):
-        if j is not None:
-            try:
-                starts[i] = float(heard[j].get("start"))
-            except Exception:
-                starts[i] = None
-    if all(s is None for s in starts):
-        return None
-    if starts[0] is None:
-        starts[0] = 0.0
-    if starts[-1] is None:
-        starts[-1] = max(s for s in starts if s is not None)
-    # Interpolate anything unmatched. A word with no time would freeze the
-    # highlight, which reads as worse than being slightly early.
-    i = 0
-    while i < len(words):
-        if starts[i] is not None:
-            i += 1; continue
-        j = i
-        while j < len(words) and starts[j] is None:
-            j += 1
-        left = starts[i - 1] if i > 0 else 0.0
-        right = starts[j] if j < len(words) else (total or left)
-        for k in range(i, j):
-            starts[k] = left + (right - left) * (k - i + 1) / (j - i + 1)
-        i = j
-    # Monotonic, always. A highlight that jumps backwards is a bug the reader
-    # sees instantly.
-    for i in range(1, len(starts)):
-        if starts[i] < starts[i - 1]:
-            starts[i] = starts[i - 1]
-    try:
-        last_end = float(heard[-1].get("end") or starts[-1])
-    except Exception:
-        last_end = starts[-1]
-    ends = starts[1:] + [max(starts[-1], total or last_end)]
-    return list(zip(starts, ends))
-
-
-def wt_sane(heard, words, times, total):
-    """Is this answer worth believing?
-
-    The reference method assumes the call either works or fails. It can do a
-    third thing: come back looking perfectly well formed and be WRONG. Whisper
-    can mishear a whole clip, or hand back times that run backwards, and the
-    interpolation then dutifully produces a smooth ramp of nonsense or a row
-    of identical numbers. A highlight frozen on the first word for a whole
-    sentence is worse than the engine marks it replaced.
-
-    So the answer has to earn its place on three counts. Every one of them was
-    written after watching this exact failure in a test.
-    """
-    n = len(words)
-    if n == 0 or not times:
-        return False
-
-    # 1. ENOUGH OF IT WAS ACTUALLY RECOGNISED. If barely any displayed word
-    #    found a partner, the times are almost all interpolated guesses
-    #    dressed up as measurements.
-    idx = wt_align(heard, words)
-    matched = sum(1 for j in idx if j is not None)
-    need = 2 if n <= 3 else max(2, int(n * 0.5))
-    if matched < need:
-        return False
-
-    # 2. IT MUST MOVE. Times that all collapse onto one another freeze the
-    #    highlight; that is the shape of a backwards answer after it has been
-    #    forced monotonic.
-    starts = [a for a, _ in times]
-    spread = starts[-1] - starts[0]
-    if total and total > 0.4 and spread < total * 0.25:
-        return False
-
-    # 3. IT MUST FIT THE CLIP. A start beyond the end of the audio means the
-    #    recogniser was describing something else.
-    if total and total > 0 and starts[-1] > total * 1.5:
-        return False
-    return True
-
-
-def wt_apply(mp3_path, json_path, language=None):
-    """Re-time an already-spoken clip from Whisper, and remember the result.
-
-    Paid for ONCE per sentence per voice: the answer is written into the same
-    json the highlight already reads, so a re-read costs nothing. Returns
-    True if the clip was re-timed."""
-    try:
-        d = json.load(open(json_path, encoding="utf-8"))
-    except Exception:
-        return False
-    # LAYER 2 MUST NOT OVERWRITE LAYER 1 WHEN LAYER 1 IS EXACT.
-    # Speechify returns the true word marks free with its audio: they are not
-    # a measurement, they are what the engine did. Whisper is a measurement,
-    # and a good one at about 80ms, but 80ms is worse than nothing at all.
-    # Re-timing a Speechify clip therefore made the highlight WORSE and spent
-    # a call to do it. Only clips whose times were inferred are re-timed.
-    if d.get("engine") in ("whisper", "speechify"):
-        return False
-    if d.get("wt_tried"):
-        return False
-    toks = d.get("tokens") or []
-    words = [t.get("w", "") for t in toks]
-    if not words:
-        return False
-    # A clip cached before tokens carried their words. Whisper would answer
-    # perfectly well and wt_align would hand back a diagonal, which is the
-    # off-by-one described in align_tokens. Refuse: the call costs money and
-    # the answer would be worse than the timing already on disk. Nothing is
-    # written, not even wt_tried, so the clip is re-timed properly the day it
-    # is next synthesised.
-    if not any(w.strip() for w in words):
-        return False
-    heard = wt_fetch(mp3_path, language=language)
-    d["wt_tried"] = True                    # never pay for the same clip twice
-    if heard:
-        t = wt_times(heard, words, d.get("total"))
-        if t and len(t) == len(toks) and wt_sane(heard, words, t, d.get("total")):
-            for tok, (a, b) in zip(toks, t):
-                tok["t"] = round(float(a), 3)
-                # `d` IS AN END TIME, NOT A DURATION. align_tokens writes an
-                # end time, refine_tokens writes an end time, and the page
-                # reads one: it releases the last word of a sentence when the
-                # playhead passes `d + 0.12`. This line used to write
-                # `b - a`, a duration, so on a whisper-timed clip the last
-                # word's release test was `playhead > 0.69` while the word
-                # itself started at 8.12 — true the instant it became
-                # current. The last word of every whisper-timed sentence
-                # never got the word highlight at all. Nothing failed, no
-                # call errored, and the other engines were fine, which is
-                # why it read as "the highlight is a bit weak at the end of
-                # sentences" for as long as it did.
-                tok["d"] = round(max(float(a) + 0.01, float(b)), 3)
-            d["tokens"] = toks
-            d["engine"] = "whisper"
-    try:
-        tmp = json_path + ".part"
-        json.dump(d, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
-        os.replace(tmp, json_path)
-    except Exception:
-        return False
-    return d.get("engine") == "whisper"
-
-# ---------------------------------------------------------------------------
-# THE KEY ROUTER
-#
-# ONE file picker for the whole app. A key file is a working note, not a
-# machine file, so keys are found inside whatever text surrounds them, each is
-# CLASSIFIED BY ITS OWN SHAPE, and each is filed into the provider that can
-# use it. Nobody is asked "which provider is this?" because the key already
-# says so.
-#
-# Ported from TTT_MINI ttt/keyring.py and Key_Tester KeyParser.kt. Two rules
-# from those repos kept verbatim, each learned the hard way:
-#   * never drop a key for its shape, shape only ranks
-#   * the line directly above a key is its label, usually an account note
-#
-# This app uses exactly two providers. A key for anything else is recognised,
-# reported, and not stored, so a person can see that it was understood and
-# simply not needed here.
-ROUTE_TARGETS = {"speechify": SPEECHIFY_KEY_FILE, "groq": GROQ_KEYFILE}
-
-
-def route_import(raw):
-    """File every key in this text into the provider that can use it.
-
-    Returns a report: how many of each provider were added, which were
-    recognised but not needed, and how many were already known."""
-    found = key_extract(raw or "")
-    report = {"added": {}, "known": {}, "other": {}, "total": len(found)}
-    for provider, path in ROUTE_TARGETS.items():
-        mine = [f for f in found if f["provider"] == provider]
-        # An unknown token could be a rebranded key for either provider, so it
-        # is offered to both rather than thrown away. A wrong guess costs one
-        # refused request; a discarded key costs the key.
-        mine += [f for f in found if f["provider"] == "unknown"]
-        if not mine:
-            continue
-        try:
-            have = open(path, encoding="utf-8", errors="replace").read()
-        except Exception:
-            have = ""
-        existing = {e["key"] for e in key_extract(have)}
-        new = [f for f in mine if f["key"] not in existing]
-        report["known"][provider] = len(mine) - len(new)
-        if not new:
-            continue
-        lines = []
-        for f in new:
-            if f.get("label"):
-                lines.append(f["label"])
-            lines.append(f["key"])
-        try:
-            os.makedirs(WEB_DIR, exist_ok=True)
-            body = (have.rstrip("\n") + "\n" if have.strip() else "")
-            tmp = path + ".part"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(body + "\n".join(lines) + "\n")
-            os.replace(tmp, path)
-            os.chmod(path, 0o600)
-        except Exception:
-            continue
-        report["added"][provider] = len(new)
-    for f in found:
-        p = f["provider"]
-        if p not in ROUTE_TARGETS and p != "unknown":
-            report["other"][p] = report["other"].get(p, 0) + 1
-    return report
-
-
-def route_list():
-    """Every key the app holds, masked, with its label and state.
-
-    Order is the order they will be TRIED, so the list doubles as the
-    fallback order: the first live one does the work, and if it is refused
-    the next takes over."""
-    out = []
-    dead_sp = set()
-    try:
-        dead_sp = {d.get("fp") if isinstance(d, dict) else d
-                   for d in json.load(open(SP_FAIL_FILE, encoding="utf-8"))}
-    except Exception:
-        pass
-    dead_gq = groq_dead()
-    for provider, path in (("speechify", SPEECHIFY_KEY_FILE), ("groq", GROQ_KEYFILE)):
-        try:
-            raw = open(path, encoding="utf-8", errors="replace").read()
-        except Exception:
-            continue
-        for i, e in enumerate(key_extract(raw)):
-            k = e["key"]
-            fp16 = hashlib.sha256(k.encode("utf-8")).hexdigest()[:16]
-            fp12 = fp16[:12]
-            dead = (fp16 in dead_gq) if provider == "groq" else \
-                   (fp12 in dead_sp or fp16 in dead_sp)
-            strong = e["provider"] == provider
-            out.append({
-                "provider": provider, "order": i + 1,
-                "mask": (k[:5] + "\u2026" + k[-4:]) if len(k) > 10 else "\u2026",
-                "label": e.get("label", ""),
-                "state": ("dead" if dead else ("live" if strong else "?")),
-                "strong": strong,
-            })
-    return out
-
-def groq_model_saved():
-    try:
-        return json.load(open(GROQ_STATE, encoding="utf-8")).get("model") or ""
-    except Exception:
-        return ""
-
-
-def groq_model_save(m):
-    try:
-        tmp = GROQ_STATE + ".part"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"model": m, "at": int(time.time())}, f)
-        os.replace(tmp, GROQ_STATE)
-    except Exception:
-        pass
-
-
-def groq_candidates():
-    """What is actually on offer today, best first.
-
-    Asked of Groq rather than assumed, so that a model being retired is a
-    normal Tuesday rather than a broken app. The preferred ones come first if
-    they still exist; anything else that can hold a conversation follows, so
-    the app keeps working even if every name below is gone."""
-    d, err = groq_call("/models", timeout=30)
-    have = []
-    if d:
-        have = [m.get("id") for m in d.get("data", []) if m.get("id")]
-    if not have:
-        return list(GROQ_PREFERRED), err
-    good = [m for m in have if not any(b in m.lower() for b in GROQ_NOT_CHAT)]
-    ordered = [m for m in GROQ_PREFERRED if m in good]
-    ordered += [m for m in sorted(good) if m not in ordered]
-    return ordered, ""
-
-
-def _groq_answer(text):
-    """Pull YES or NO out of whatever shape the model replied in.
-
-    Some models write their reasoning inside the content between <think> tags;
-    others put it in a separate field and leave content empty. Only the answer
-    is wanted, and only if it is unambiguous."""
-    if not text:
-        return ""
-    t = re.sub(r"<think>.*?</think>", " ", text, flags=re.S | re.I)
-    t = re.sub(r"<[^>]+>", " ", t)
-    up = t.upper()
-    yes = re.search(r"\bYES\b", up)
-    no = re.search(r"\bNO\b", up)
-    if yes and not no:
-        return "YES"
-    if no and not yes:
-        return "NO"
-    if yes and no:                      # both words appear: take the first
-        return "YES" if yes.start() < no.start() else "NO"
-    return ""
-
-
-def groq_is_english(text):
-    """Ask Groq whether this is English. Returns (True/False/None, model, err).
-
-    None means nobody could be asked, which is different from 'not English'
-    and must never be turned into Croatian by accident."""
-    body = text or ""
-    spans = split_sentences(body)[:5]
-    sample = " ".join(body[a:b].strip() for a, b in spans).strip()[:1200]
-    if not sample:
-        return None, "", "nothing to look at"
-    # A model asked "is 12345 English?" answers NO, quite correctly, and NO
-    # here means Croatian. Digits and punctuation are neither language, so
-    # they are never worth a question.
-    if len(re.findall(r"[^\W\d_]", sample, flags=re.UNICODE)) < 8:
-        return None, "", "not enough words to judge"
-    order = []
-    saved = groq_model_saved()
-    if saved:
-        order.append(saved)
-    cands, err = groq_candidates()
-    order += [m for m in cands if m not in order]
-    if not order:
-        return None, "", err or "no Groq model available"
-    last = err or "no Groq model answered"
-    for model in order[:5]:
-        payload = {
-            "model": model, "temperature": 0, "max_tokens": 512,
-            "messages": [
-                {"role": "system",
-                 "content": "You identify languages. Answer with exactly one "
-                            "word: YES or NO. No explanation."},
-                {"role": "user",
-                 "content": "Is the following text written in English?\n\n" + sample},
-            ],
-        }
-        d, e = groq_call("/chat/completions", payload=payload, timeout=40)
-        if not d:
-            last = e or last
-            continue
-        try:
-            msg = d["choices"][0]["message"]
-        except Exception:
-            last = "Groq replied in an unexpected shape"
-            continue
-        ans = _groq_answer(msg.get("content") or "")
-        if not ans:
-            # a model that will not answer plainly is the wrong model for this
-            last = "%s did not answer yes or no" % model
-            continue
-        if model != saved:
-            groq_model_save(model)
-        return (ans == "YES"), model, ""
-    return None, "", last
-
-# ---------------------------------------------------------------------------
-# CROATIAN
-#
-# Speechify has NO Croatian voice. The full catalogue was walked, 985 voices,
-# every page: there is no hr-HR on any model. The only Slavic locales that
-# exist at all are ru-RU (50), pl-PL (2) and uk-UA (2). So Croatian is always
-# read by a foreign voice, and the question is only which foreign voice
-# mangles it least.
-#
-# Marko compared five renderings of the same Croatian sentence and chose a
-# Ukrainian voice first: Slavic phonetics handle c-caron, c-acute, z-caron,
-# s-caron, d-stroke and the -lj- -nj- clusters that English simply cannot.
-# Do not substitute other voices for these two without asking him.
-#
-# MODEL COVERAGE, measured rather than taken from the documentation:
-#     simba-english        5 locales   en-AU en-GB en-IN en-NG en-US
-#     simba-3.2            2 locales   en-GB en-US
-#     simba-multilingual  36 locales
-#     simba-3.0           36 locales
-# lesya exists ONLY on simba-multilingual and simba-3.0, so calling it with
-# simba-english fails. Beatrice supports all four, but for Croatian she must
-# be asked for on simba-multilingual, which is the whole point of offering
-# her as the second option.
-SP_MODEL_MULTI = "simba-multilingual"
-# Ported from TTT_MINI MaSpeechify.kt, ordered as Baba ranked them by ear, so
-# the first entry is the shipped default and the settings screen can simply
-# show the list.
-#
-# THE MODEL FOLLOWS THE VOICE, never a global default. lesya exists only on
-# simba-multilingual and simba-3.0; simba-3.2 answers HTTP 400 for any voice
-# outside the eight curated _32 ids. Both measured, not read.
-#
-# Beatrice appears in BOTH lists, on a different model in each. She is the
-# same voice; asked for on simba-multilingual she will attempt Croatian, and
-# on simba-english she is the English reader.
-CRO_VOICES = [
-    {"id": "lesya",       "name": "Lesya",    "sub": "Ukrainian female \u2014 Slavic sounds",
-     "model": SP_MODEL_MULTI},
-    {"id": "beatrice_32", "name": "Beatrice", "sub": "British female \u2014 warm",
-     "model": SP_MODEL_MULTI},
-    {"id": "dominika",    "name": "Dominika", "sub": "Polish female",
-     "model": SP_MODEL_MULTI},
-    {"id": "daria",       "name": "Daria",    "sub": "Russian female",
-     "model": SP_MODEL_MULTI},
-]
-# THE IDS CARRY THE _32 SUFFIX. TTT_MINI's table lists imogen, edmund and hugh
-# bare, and three of those four answer HTTP 404 on this account: the curated
-# British voices are published as imogen_32, edmund_32 and hugh_32. Checked
-# against the live catalogue rather than copied, and every one of the eight
-# seats below was spoken for real before this shipped.
-ENG_VOICES = [
-    {"id": "beatrice_32", "name": "Beatrice", "sub": "British female \u2014 warm",
-     "model": SP_MODEL},
-    {"id": "imogen_32",   "name": "Imogen",   "sub": "British female",
-     "model": SP_MODEL},
-    {"id": "edmund_32",   "name": "Edmund",   "sub": "British male",
-     "model": SP_MODEL},
-    {"id": "hugh_32",     "name": "Hugh",     "sub": "British male",
-     "model": SP_MODEL},
-]
-CRO_DEFAULT = "lesya"
-ENG_DEFAULT = "beatrice_32"
-CRO_SAMPLE = ("Dobar dan. Rije\u010d je o \u010di\u0161\u0107enju, "
-              "\u0111aci u\u010de \u017euto sunce, a \u0161uma \u0161umi "
-              "tiho pokraj Kukljice.")
-
-_CRO_MARKS = set("\u010d\u0107\u017e\u0161\u0111\u010c\u0106\u017d\u0160\u0110")
-_CRO_WORDS = {
-    "je", "su", "da", "se", "ne", "sam", "smo", "ste", "bi", "biti", "nije",
-    "ima", "nema", "kao", "ali", "ili", "jer", "pa", "te", "sve", "vi\u0161e",
-    "ovo", "ono", "taj", "ta", "to", "koji", "koja", "koje", "kada", "gdje",
-    "\u0161to", "kako", "jo\u0161", "samo", "vec", "ve\u0107", "bez", "pod",
-    "nad", "pri", "kroz", "prema", "izme\u0111u", "hvala", "dobar", "dobro",
-}
-_ENG_WORDS = {
-    "the", "and", "of", "to", "in", "is", "it", "that", "for", "on", "with",
-    "as", "was", "at", "by", "an", "be", "this", "have", "from", "or", "one",
-    "had", "but", "what", "all", "were", "when", "we", "there", "can", "said",
-}
-
-def looks_croatian(text):
-    """Is this sentence Croatian?
-
-    Two signals, and either is enough on its own, because a short sentence may
-    carry only one of them. Diacritics are decisive: no English text contains
-    c-caron or d-stroke. Otherwise a count of Croatian function words against
-    English ones, which settles sentences like 'To je bilo dobro' that happen
-    to have no accents in them at all.
-    """
-    if not text:
-        return False
-    for ch in text:
-        if ch in _CRO_MARKS:
-            return True
-    words = re.findall(r"[a-z\u0161\u0111\u010d\u0107\u017e]+", text.lower())
-    if not words:
-        return False
-    hr = sum(1 for w in words if w in _CRO_WORDS)
-    en = sum(1 for w in words if w in _ENG_WORDS)
-    if en > hr:
-        return False
-    return hr >= 2 or (hr >= 1 and len(words) <= 4)
-
-
-def cro_voice_id():
-    v = load_state().get("croVoice") or CRO_DEFAULT
-    return v if any(c["id"] == v for c in CRO_VOICES) else CRO_DEFAULT
-
-
-def eng_voice_id():
-    v = load_state().get("engVoice") or ENG_DEFAULT
-    return v if any(c["id"] == v for c in ENG_VOICES) else ENG_DEFAULT
-
-
-def sp_seat(vid, table, default):
-    """The chosen row from one of the two voice lists.
-
-    Named sp_seat rather than sp_pick because sp_pick already exists further
-    down for the catalogue ordering, and the later definition silently wins in
-    Python. Two functions with one name is a bug that compiles."""
-    for v in table:
-        if v["id"] == vid:
-            return v
-    for v in table:
-        if v["id"] == default:
-            return v
-    return table[0]
-
-
-_lang_force = threading.local()
-
-def reading_lang():
-    """Which language the app is reading, resolved to eng or hr.
-
-    THE SWITCH IS THE AUTHORITY. Only AUTO is automatic; that is the whole
-    point of having three settings rather than two. ENG means English even
-    when the page is Croatian, because a person who has pressed ENG has said
-    what they want and being overruled by a guess is not help.
-    """
-    forced = getattr(_lang_force, "v", None)
-    if forced:                  # /api/say names its language outright
-        return forced
-    st = load_state()
-    mode = st.get("lang", "eng")
-    if mode == "hr":
-        return "hr"
-    if mode == "eng":
-        return "eng"
-    return "hr" if st.get("langAuto") == "hr" else "eng"
-
-
-def sp_voice_for(text, voice_id):
-    """Which voice and which model this sentence should be spoken with.
-
-    The pairing matters as much as the choice: a voice asked for on a model
-    that does not carry it returns an error, not a fallback.
-
-    This used to ask looks_croatian about every sentence no matter what the
-    switch said, so ENG quietly handed Croatian sentences to the Croatian
-    voice. The switch decides; the text does not get a vote unless the switch
-    has handed it one by being set to AUTO."""
-    if reading_lang() == "hr":
-        v = sp_seat(cro_voice_id(), CRO_VOICES, CRO_DEFAULT)
-    else:
-        v = sp_seat(eng_voice_id(), ENG_VOICES, ENG_DEFAULT)
-    return v["id"], v["model"]
-
-SP_PAGE = 200                 # the API caps a page here; default is only 50
-SP_MAX_PAGES = 12
-SP_LIMITED_REST = 300         # seconds a 429'd key is stood down before retry
-
-SP_VOICES = {}
-_sp_lock = threading.Lock()
-_sp_key = None                # the key in use right now
-_sp_err = ""
-_sp_limited = {}              # key -> unix time it may be tried again
-_sp_skip = set()             # candidates that turned out not to be keys
-_sp_last = None              # the key that carried the last successful call
-
-
-def sp_vkey(voice_id):
-    """Stable on-disk folder name for one Speechify voice. Clips cache under
-    the voice, so this depends on the voice id and nothing else."""
-    return "sp_" + re.sub(r"[^A-Za-z0-9]", "", str(voice_id))[:40]
-
-
-def sp_mask(key):
-    """Never show a key. If one must be named at all, name it like this."""
-    if not key:
-        return ""
-    return key[:6] + "\u2026" + key[-4:]
-
-
-def sp_fingerprint(key):
-    """Identify a key without storing it. The dead list is keyed by this, so
-    that file can be read by anyone and gives up nothing."""
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-
-
-def sp_load_keys():
-    """Every candidate in the file, strong ones first, each with the label
-    written above it. File order is try order within each tier. A line that is
-    not a candidate becomes the label for the next one, which is how a shared
-    file says whose key is whose."""
-    try:
-        raw = open(SPEECHIFY_KEY_FILE, encoding="utf-8").read()
-    except Exception:
-        return []
-    strong, weak, seen, label = [], [], set(), ""
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s or s == "[DELETED]":
-            continue
-        if SP_MAYBE_RE.match(s):
-            if s in seen:
-                continue
-            seen.add(s)
-            rec = {"key": s, "label": label or "unnamed",
-                   "strong": bool(SP_KEY_RE.match(s))}
-            (strong if rec["strong"] else weak).append(rec)
-            label = ""
-        else:
-            label = s[:40]
-    return strong + weak
-
-
-def sp_fail_load():
-    try:
-        d = json.load(open(SP_FAIL_FILE, encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-
-
-def sp_use_load():
-    try:
-        d = json.load(open(SP_USE_FILE, encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-
-
-def sp_note_usage(key, chars):
-    """Speechify says what each request cost in billable_characters_count, so
-    keep a running total per key. Shared files get spent unevenly and there is
-    no other way to see which account is carrying everyone."""
-    if not key:
-        return
-    try:
-        chars = int(chars or 0)
-    except (TypeError, ValueError):
-        return
-    d = sp_use_load()
-    fp = sp_fingerprint(key)
-    rec = d.get(fp) or {"chars": 0, "calls": 0}
-    rec["chars"] = int(rec.get("chars", 0)) + max(0, chars)
-    rec["calls"] = int(rec.get("calls", 0)) + 1
-    rec["at"] = int(time.time())
-    d[fp] = rec
-    try:
-        os.makedirs(WEB_DIR, exist_ok=True)
-        json.dump(d, open(SP_USE_FILE, "w", encoding="utf-8"), ensure_ascii=False)
-    except Exception:
-        pass
-
-
-def sp_fail_save(d):
-    try:
-        os.makedirs(WEB_DIR, exist_ok=True)
-        json.dump(d, open(SP_FAIL_FILE, "w", encoding="utf-8"), ensure_ascii=False)
-    except Exception:
-        pass
-
-
-def sp_condemn(key, label, reason):
-    """Mark a key dead, for good, so it is never spent on again."""
-    global _sp_key
-    d = sp_fail_load()
-    d[sp_fingerprint(key)] = {"mask": sp_mask(key), "label": label or "",
-                              "reason": reason, "at": int(time.time())}
-    sp_fail_save(d)
-    with _sp_lock:
-        if _sp_key == key:
-            _sp_key = None
-
-
-def sp_revive(fp):
-    d = sp_fail_load()
-    if fp in d:
-        del d[fp]
-        sp_fail_save(d)
-        return True
-    return False
-
-
-def sp_drop(fp):
-    """Strike a key out of the file itself. The line is replaced rather than
-    deleted so the label above it still lines up with nothing."""
-    entries = sp_load_keys()
-    target = next((e for e in entries if sp_fingerprint(e["key"]) == fp), None)
-    if target is None:
-        sp_revive(fp)
-        return False
-    try:
-        lines = open(SPEECHIFY_KEY_FILE, encoding="utf-8").read().splitlines()
-        out = ["[DELETED]" if ln.strip() == target["key"] else ln for ln in lines]
-        with open(SPEECHIFY_KEY_FILE, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
-        try:
-            os.chmod(SPEECHIFY_KEY_FILE, 0o600)
-        except Exception:
-            pass
-    except Exception:
-        return False
-    sp_revive(fp)
-    return True
-
-
-def sp_live_keys():
-    """The candidates still worth trying: not condemned, not resting off a
-    429, and not already shown to be something other than a key."""
-    dead = sp_fail_load()
-    now = time.time()
-    out = []
-    for e in sp_load_keys():
-        if sp_fingerprint(e["key"]) in dead:
-            continue
-        if e["key"] in _sp_skip:
-            continue
-        if _sp_limited.get(e["key"], 0) > now:
-            continue
-        out.append(e)
-    return out
-
-
-def sp_current(advance=False):
-    """The key to speak through. No network, no speculative testing: the first
-    key not known to be dead simply gets used. `advance` steps past the one in
-    hand after it has just failed."""
-    global _sp_key, _sp_err
-    with _sp_lock:
-        live = sp_live_keys()
-        if not live:
-            total = len(sp_load_keys())
-            dead = len(sp_fail_load())
-            if not total:
-                _sp_err = "no Speechify keys loaded"
-            elif dead >= total:
-                _sp_err = "all %d keys are marked dead" % total
-            else:
-                _sp_err = "every key is rate limited just now"
-            _sp_key = None
-            return None, ""
-        if advance or not _sp_key:
-            if advance and _sp_key:
-                nxt = None
-                for i, e in enumerate(live):
-                    if e["key"] == _sp_key and i + 1 < len(live):
-                        nxt = live[i + 1]
-                        break
-                _sp_key = (nxt or live[0])["key"]
-            else:
-                _sp_key = live[0]["key"]
-        elif not any(e["key"] == _sp_key for e in live):
-            _sp_key = live[0]["key"]
-        lbl = next((e["label"] for e in live if e["key"] == _sp_key), "")
-        _sp_err = ""
-        return _sp_key, lbl
-
-
-def sp_note_limited(key):
-    _sp_limited[key] = time.time() + SP_LIMITED_REST
-
-
-def sp_call(path, method="GET", payload=None, timeout=60, tries=None):
-    """One request, carried by the ring. A 401/403 condemns the key in hand and
-    the very same request is retried on the next one, so a revoked key costs a
-    single wasted call and is never tried again in this life."""
-    global _sp_err
-    global _sp_last
-    live = sp_live_keys()
-    strong = {e["key"]: e.get("strong", True) for e in live}
-    tries = tries if tries is not None else max(1, len(live))
-    last = "no Speechify key"
-    for attempt in range(tries):
-        key, label = sp_current(advance=(attempt > 0))
-        if not key:
-            return None, _sp_err or last
-        try:
-            data = json.dumps(payload).encode("utf-8") if payload is not None else None
-            req = urllib.request.Request(SP_API + path, data=data)
-            req.add_header("Authorization", "Bearer " + key)
-            if data is not None:
-                req.add_header("Content-Type", "application/json")
-            if method != "GET" and data is None:
-                req.method = method
-            body = urllib.request.urlopen(req, timeout=timeout).read()
-            _sp_err = ""
-            _sp_last = key
-            return json.loads(body.decode("utf-8", "replace")), ""
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                if strong.get(key, True):
-                    sp_condemn(key, label, "rejected (HTTP %d)" % e.code)
-                    last = "a key was rejected and marked dead"
-                else:
-                    # almost certainly a long word from the file rather than a
-                    # credential. Skip it for the session, do not gravestone it.
-                    _sp_skip.add(key)
-                    last = "skipped something that was not a key"
-                continue                      # same request, next key
-            if e.code == 429:
-                sp_note_limited(key)
-                last = "rate limited"
-                continue
-            last = "Speechify HTTP %d" % e.code
-            break
-        except Exception as e:
-            last = "Speechify unreachable: %s" % str(e)[:80]
-            break
-    _sp_err = last
-    return None, last
-
-
-def sp_probe(entry):
-    """Deliberately test ONE key. Only the Settings button does this."""
-    key = entry["key"]
-    try:
-        req = urllib.request.Request(SP_API + "/v1/voices?limit=1")
-        req.add_header("Authorization", "Bearer " + key)
-        code = urllib.request.urlopen(req, timeout=15).getcode()
-        return "WORKING" if 200 <= code < 300 else "OTHER"
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            sp_condemn(key, entry.get("label", ""), "rejected (HTTP %d)" % e.code)
-            return "REJECTED"
-        if e.code == 429:
-            sp_note_limited(key)
-            return "LIMITED"
-        return "OTHER"
-    except Exception:
-        return "OFFLINE"
-
-
-def sp_test_all():
-    """The whole ring, on demand. Condemns whatever is dead along the way."""
-    counts = {"WORKING": 0, "REJECTED": 0, "LIMITED": 0, "OTHER": 0, "OFFLINE": 0}
-    dead = sp_fail_load()
-    for e in sp_load_keys():
-        if sp_fingerprint(e["key"]) in dead:
-            counts["REJECTED"] += 1
-            continue
-        counts[sp_probe(e)] += 1
-    with _sp_lock:
-        globals()["_sp_key"] = None
-    return counts
-
-
-# ---------- Speechify voice catalogue ----------
-def _sp_sex(v):
-    g = str(v.get("gender") or v.get("sex") or "").lower()
-    return "F" if g.startswith("f") else ("M" if g.startswith("m") else "")
-
-
-def _sp_locales(v):
-    out = set()
-    for k in ("locale", "language", "lang"):
-        if v.get(k):
-            out.add(str(v[k]).replace("_", "-"))
-    for m in (v.get("models") or []):
-        if not isinstance(m, dict):
-            continue
-        for lg in (m.get("languages") or []):
-            if isinstance(lg, dict):
-                for k in ("locale", "language", "lang"):
-                    if lg.get(k):
-                        out.add(str(lg[k]).replace("_", "-"))
-            elif lg:
-                out.add(str(lg).replace("_", "-"))
-    return out
-
-
-def _sp_name(v):
-    return str(v.get("display_name") or v.get("name") or v.get("id") or "Voice").strip()
-
-
-def _sp_tone(v):
-    """The one-word character Speechify prints beside a name lives in the tags
-    as timbre:warm and the like."""
-    for t in (v.get("tags") or []):
-        s = str(t)
-        if s.startswith("timbre:"):
-            return s.split(":", 1)[1].replace("-", " ").capitalize()
-    return ""
-
-
-def sp_fetch_all_voices():
-    """Every voice, not the first page of them.
-
-    /v1/voices is paginated and defaults to fifty, which is why an earlier
-    version of this saw only names beginning with A and could find exactly one
-    British voice in a catalogue that actually holds thirty three. Walk the
-    cursor to the end."""
-    out, cursor = [], None
-    for _ in range(SP_MAX_PAGES):
-        q = "?limit=%d" % SP_PAGE + (("&cursor=" + urllib.parse.quote(cursor)) if cursor else "")
-        d, err = sp_call("/v1/voices" + q, timeout=30)
-        if d is None:
-            return (out, "") if out else (None, err)
-        items = d.get("voices") if isinstance(d, dict) else d
-        if not isinstance(items, list):
-            break
-        out.extend(items)
-        cursor = d.get("next_cursor") if isinstance(d, dict) else None
-        if not (isinstance(d, dict) and d.get("has_more")) or not cursor:
-            break
-    return out, ""
-
-
-def _sp_rank(v):
-    """Lower sorts earlier. Curated first, then the ones the docs call
-    popular, then alphabetical."""
-    n = v["name"].lower()
-    if n in SP_CURATED:
-        return (0, SP_CURATED.index(n), n)
-    if n in SP_POPULAR:
-        return (1, SP_POPULAR.index(n), n)
-    return (2, 0, n)
-
-
-def sp_pick(raw_voices, accent):
-    """EVERY voice for one accent, ordered, and zipped female, male, female,
-    male so that any four consecutive entries are two of each. The front end
-    slices this four at a time, so page one is the curated pairs and the rest
-    of the catalogue follows behind it in a predictable order."""
-    loc = next((a["locale"] for a in SP_ACCENTS if a["key"] == accent), "en-GB")
-    pool, seen = {"F": [], "M": []}, set()
-    for v in raw_voices:
-        if not isinstance(v, dict):
-            continue
-        sex = _sp_sex(v)
-        if sex not in pool:
-            continue
-        if not any(l == loc or l.startswith(loc) for l in _sp_locales(v)):
-            continue
-        vid = v.get("id") or v.get("voice_id")
-        nm = _sp_name(v)
-        if not vid or nm.lower() in seen:
-            continue                      # the catalogue repeats a few names
-        seen.add(nm.lower())
-        pool[sex].append({"id": str(vid), "name": nm, "sex": sex,
-                          "tone": _sp_tone(v), "accent": accent})
-    for sex in ("F", "M"):
-        pool[sex].sort(key=_sp_rank)
-    out = []
-    # zip the two lists in pairs. When one sex runs out the other simply
-    # continues, so no voice is ever dropped for want of a partner.
-    i = j = 0
-    while i < len(pool["F"]) or j < len(pool["M"]):
-        for _ in range(SP_PER_SEX):
-            if i < len(pool["F"]):
-                out.append(pool["F"][i]); i += 1
-        for _ in range(SP_PER_SEX):
-            if j < len(pool["M"]):
-                out.append(pool["M"][j]); j += 1
-    return out
-
-
-def sp_register(voices):
-    out = []
-    for i, v in enumerate(voices):
-        rec = dict(v)
-        rec["vkey"] = sp_vkey(v["id"])
-        rec["fid"] = 1000 + i
-        acc = next((a for a in SP_ACCENTS if a["key"] == v["accent"]), None)
-        rec["label"] = (acc["label"] if acc else "English") + \
-                       (" female" if v["sex"] == "F" else " male")
-        SP_VOICES[rec["vkey"]] = rec
-        out.append(rec)
-    return out
-
-
-def sp_cache_read():
-    """The cached catalogue, or nothing if it was written by an older shape."""
-    try:
-        d = json.load(open(SP_CACHE_FILE, encoding="utf-8"))
-    except Exception:
-        return {}
-    if not isinstance(d, dict) or d.get("v") != SP_CACHE_V:
-        return {}
-    return d
-
-
-def sp_catalogue(accent, refresh=False):
-    """The four voices for an accent, from a small on-disk cache so the picker
-    still draws with no network, refreshed on demand."""
-    global _sp_err
-    if accent not in SP_ACCENT_KEYS:
-        accent = SP_ACCENT_KEYS[0]
-    cached = sp_cache_read()
-    have = cached.get("byAccent", {}).get(accent) if isinstance(cached, dict) else None
-    # A belt as well as braces: anything at or under one page is not a
-    # catalogue, it is the remains of an older picker. Go and fetch properly.
-    if have and len(have) <= SP_PER_SET:
-        have = None
-    if have and not refresh:
-        return sp_register(have), ""
-    voices, err = sp_fetch_all_voices()
-    if not voices:
-        if have:
-            return sp_register(have), err or _sp_err
-        return [], err or _sp_err or "no working Speechify key"
-    store = cached.get("byAccent", {}) if isinstance(cached, dict) else {}
-    for acc in SP_ACCENT_KEYS:                 # both accents from one fetch
-        picked = sp_pick(voices, acc)
-        if picked:
-            store[acc] = picked
-    try:
-        json.dump({"v": SP_CACHE_V, "byAccent": store, "at": int(time.time())},
-                  open(SP_CACHE_FILE, "w", encoding="utf-8"), ensure_ascii=False)
-    except Exception:
-        pass
-    if not store.get(accent):
-        _sp_err = "no %s voices in this catalogue" % accent.upper()
-        return [], _sp_err
-    _sp_err = ""
-    return sp_register(store[accent]), ""
-
-
-# ---------- Speechify speech marks -> the token shape the highlight speaks --
-def sp_tokens(text, marks):
-    """Speechify hands back character offsets into the very text it was given
-    and millisecond times measured from the audio it just made. Verified
-    character-for-character against the source, so nothing is inferred here:
-    the marks are flattened, converted to seconds, clamped, and tidied so each
-    word holds until the next begins."""
-    flat = []
-
-    def walk(node):
-        if not isinstance(node, dict):
-            return
-        kids = node.get("chunks") or node.get("nestedChunks") or []
-        if kids:
-            for c in kids:
-                walk(c)
-            return
-        if "start_time" in node or "startTime" in node:
-            flat.append(node)
-
-    if isinstance(marks, list):
-        for m in marks:
-            walk(m)
-    else:
-        walk(marks)
-    if not flat:
-        return []
-    n = len(text)
-    out = []
-    for m in flat:
-        try:
-            s = int(m.get("start", m.get("startOffset", 0)))
-            e = int(m.get("end", m.get("endOffset", s)))
-            t = float(m.get("start_time", m.get("startTime", 0))) / 1000.0
-            d = float(m.get("end_time", m.get("endTime", 0))) / 1000.0
-        except (TypeError, ValueError):
-            continue
-        s = max(0, min(n, s))
-        e = max(s, min(n, e))
-        if e <= s:
-            continue
-        out.append({"s": s, "e": e, "t": round(t, 3), "d": round(d, 3)})
-    if not out:
-        return []
-    out.sort(key=lambda w: (w["t"], w["s"]))
-    prev = -1.0
-    for w in out:
-        if w["t"] <= prev:
-            w["t"] = round(prev + 0.01, 3)
-        prev = w["t"]
-    for i, w in enumerate(out):
-        nxt = out[i + 1]["t"] if i + 1 < len(out) else w["d"]
-        if w["d"] <= w["t"] or w["d"] > nxt:
-            w["d"] = nxt
-        if w["d"] <= w["t"]:
-            w["d"] = round(w["t"] + 0.05, 3)
-        w["d"] = round(w["d"], 3)
-    return out
-
-
-def synth_unit_speechify(text, voice_id, mp3_path, json_path):
-    """One sentence, one mp3, one timing file. The ring handles a key dying
-    mid-sentence: sp_call condemns it and retries this very request."""
-    voice_id, model = sp_voice_for(text, voice_id)
-    payload = {"input": text, "voice_id": voice_id,
-               "audio_format": "mp3", "model": model}
-    body, err = sp_call("/v1/audio/speech", payload=payload, timeout=120)
-    if body is None:
-        return err or "Speechify failed"
-    try:
-        audio = base64.b64decode(body.get("audio_data") or "")
-    except Exception:
-        audio = b""
-    if not audio:
-        return "Speechify returned no audio"
-    try:
-        with open(mp3_path + ".part", "wb") as f:
-            f.write(audio)
-        os.replace(mp3_path + ".part", mp3_path)
-    except Exception as e:
-        return "could not write the clip: %s" % e
-    sp_note_usage(_sp_last, body.get("billable_characters_count"))
-    tokens = sp_tokens(text, body.get("speech_marks") or {})
-    engine = "speechify"
-    if not tokens:
-        tokens = align_tokens(text, [], None)
-        ref, dur, changed = refine_tokens(mp3_path, tokens)
-        if changed:
-            tokens = ref
-        engine = "speechify-pcm"
-    total = 0.0
-    for t in tokens:
-        if t.get("d", 0.0) > total:
-            total = t["d"]
-    json.dump({"tokens": tokens, "bounds": [], "total": round(total, 3),
-               "engine": engine, "sil": measure_silence(mp3_path)},
-              open(json_path, "w", encoding="utf-8"), ensure_ascii=False)
-    return ""
-
-
-# ---------- the engines heal themselves, and one of them always speaks ----------
-# 31.10.2026. Microsoft changed how its read-aloud service checks the
-# Sec-MS-GEC token. edge-tts 7.2.8, installed in September and never touched
-# again, kept sending the old one, and every sentence came back 403. Nothing
-# in the app had changed; the service had, and the app was silent.
-#
-# Two answers, so a change on someone else's server can never again end in
-# silence here:
-#
-#   HEAL      A refused handshake upgrades edge-tts in the background and
-#             reloads it. Once a day the server looks for a newer one anyway,
-#             so the next change is usually met before it is ever noticed.
-#   FALL BACK While an engine fails, the sentence goes to the next one:
-#             Edge -> Google -> Speechify, Speechify -> Edge -> Google.
-#             Free before paid. The stand-in clip lives in its own folder,
-#             never in the voice's own, and is served uncached, so the real
-#             voice returns by itself the moment its engine is back.
-import sys, importlib
-
-ENGINE_DOWN_FOR = 120          # seconds a failing engine goes to the back
-FALLBACK_ORDER = {"edge": ["google", "speechify"],
-                  "speechify": ["edge", "google"]}
-HEAL_FILE = os.path.join(HOME, ".maread-web", "edge_heal.json")
-_down = {}                     # engine -> unix time it is trusted again
-_heal_lock = threading.Lock()
-_heal_next = 0.0               # in-memory gate for the daily look
-
-ENGINE_LOG = os.path.join(HOME, ".maread-web", "engines.log")
-
-def engine_log(msg):
-    """Every stand-in, with the reason, so a switch can be explained after."""
-    try:
-        with open(ENGINE_LOG, "a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (time.strftime("%d.%m %H:%M:%S"), msg[:400]))
-    except Exception:
-        pass
-
-def engine_down(eng):
-    return _down.get(eng, 0) > time.time()
-
-def edge_version():
-    try:
-        from importlib.metadata import version
-        return version("edge-tts")
-    except Exception:
-        return "?"
-
-def edge_heal(reason, min_gap):
-    """pip install --upgrade edge-tts in a thread, at most once per min_gap
-    seconds across restarts. The modules are dropped from sys.modules so the
-    next `import edge_tts` in synth_unit loads the new code without a
-    restart. A clip being streamed at that moment keeps the old module."""
-    global _heal_next
-    now = time.time()
-    if now < _heal_next and min_gap >= 86400:
-        return
-    def run():
-        global _heal_next
-        if not _heal_lock.acquire(blocking=False):
-            return
-        try:
-            try:
-                last = json.load(open(HEAL_FILE, encoding="utf-8")).get("at", 0)
-            except Exception:
-                last = 0
-            if time.time() - last < min_gap:
-                _heal_next = last + 86400
-                return
-            before = edge_version()
-            try:
-                r = subprocess.run([sys.executable, "-m", "pip", "install",
-                                    "--upgrade", "--no-cache-dir", "edge-tts"],
-                                   capture_output=True, text=True, timeout=600)
-                rc, tail = r.returncode, (r.stdout + r.stderr)[-400:]
-            except Exception as e:
-                rc, tail = -1, str(e)[-400:]
-            for m in [m for m in list(sys.modules)
-                      if m == "edge_tts" or m.startswith("edge_tts.")]:
-                sys.modules.pop(m, None)
-            importlib.invalidate_caches()
-            after = edge_version()
-            if after != before:
-                _down.pop("edge", None)     # new code: give it a chance now
-            rec = {"at": time.time(), "reason": reason, "before": before,
-                   "after": after, "rc": rc, "tail": tail}
-            try:
-                json.dump(rec, open(HEAL_FILE, "w", encoding="utf-8"))
-            except Exception:
-                pass
-            _heal_next = time.time() + 86400
-        finally:
-            _heal_lock.release()
-    threading.Thread(target=run, daemon=True).start()
-
-def edge_refused(e):
-    """Edge threw. Send it to the back of the queue for a while, and if the
-    service actually refused us, as opposed to the phone being offline, the
-    library is the likely culprit: upgrade it."""
-    _down["edge"] = time.time() + ENGINE_DOWN_FOR
-    s = "%s %s" % (type(e).__name__, e)
-    if "403" in s or "401" in s or "Handshake" in s:
-        edge_heal("refused: " + s[:160], 3600)
-
-GOOGLE_TTS = "https://translate.google.com/translate_tts"
-
-def _google_chunks(text, cap=190):
-    """The endpoint takes about 200 characters. Split on spaces; a run with
-    no spaces in it at all is cut where it must be."""
-    out, cur = [], ""
-    for w in text.split():
-        while len(w) > cap:
-            if cur:
-                out.append(cur); cur = ""
-            out.append(w[:cap]); w = w[cap:]
-        if cur and len(cur) + 1 + len(w) > cap:
-            out.append(cur); cur = w
-        else:
-            cur = (cur + " " + w) if cur else w
-    if cur:
-        out.append(cur)
-    return out
-
-def synth_unit_google(text, locale, mp3_path, json_path):
-    """The keyless voice behind Google Translate. Plainer than the other two,
-    but it answers, in every language the app has, with no key and no quota.
-    Its mp3 is the same 24 kHz mono Edge sends, so the waveform timing that
-    serves a Speechify clip without marks serves this one too."""
-    tls = [locale]
-    if locale.split("-")[0] != locale:
-        tls.append(locale.split("-")[0])
-    audio, err = b"", "Google returned no audio"
-    for tl in tls:
-        try:
-            parts = []
-            for q in _google_chunks(text):
-                url = GOOGLE_TTS + "?" + urllib.parse.urlencode(
-                    {"ie": "UTF-8", "client": "tw-ob", "tl": tl, "q": q})
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                parts.append(urllib.request.urlopen(req, timeout=30).read())
-            audio = b"".join(parts)
-            if audio:
-                break
-        except Exception as e:
-            err = "Google failed: %s" % e
-    if not audio:
-        return err
-    try:
-        with open(mp3_path + ".part", "wb") as f:
-            f.write(audio)
-        os.replace(mp3_path + ".part", mp3_path)
-    except Exception as e:
-        return "could not write the clip: %s" % e
-    tokens = align_tokens(text, [], None)
-    ref, dur, changed = refine_tokens(mp3_path, tokens)
-    if changed:
-        tokens = ref
-    total = 0.0
-    for t in tokens:
-        if t.get("d", 0.0) > total:
-            total = t["d"]
-    json.dump({"tokens": tokens, "bounds": [], "total": round(total, 3),
-               "engine": "google-pcm", "sil": measure_silence(mp3_path)},
-              open(json_path, "w", encoding="utf-8"), ensure_ascii=False)
-    return ""
-
-def _lang_of(vkey):
-    """The language a sentence is meant to be heard in: an Edge voice knows
-    its own, a Speechify key is told by the switch."""
-    if vkey in VOICE_BY_VKEY:
-        return VKEY_LANG.get(vkey, "en")
-    return "hr" if reading_lang() == "hr" else "en"
-
-def synth_as(eng, sent, vkey, mp3, js):
-    """Speak one sentence with one engine. Returns (error, applies): an
-    engine that does not apply here (no key, wrong language) is skipped
-    without being counted as down."""
-    lang = _lang_of(vkey)
-    if eng == "edge":
-        if vkey in VOICE_BY_VKEY:
-            voice = VOICE_BY_VKEY[vkey][0]
-        else:
-            voice = VOICE_BY_VKEY["hrF" if lang == "hr" else "ukF"][0]
-        err = synth_unit(sent, voice, mp3, js)
-        if err and "403" not in err:
-            # One blip on the line is not an outage. 31.10.2026 a single
-            # dropped connection sent the next three Croatian sentences to
-            # Google for two minutes; asking once more keeps Edge reading.
-            time.sleep(0.5)
-            err = synth_unit(sent, voice, mp3, js)
-            if not err:
-                _down.pop("edge", None)
-        return err, True
-    if eng == "speechify":
-        try:
-            if not sp_live_keys():
-                return "no Speechify key", False
-        except Exception:
-            return "no Speechify key", False
-        # Speechify speaks whatever the switch says; standing in for an
-        # Edge voice of another language it would read in the wrong one.
-        if vkey in VOICE_BY_VKEY and lang != _lang_of(SP_SEAT_VKEY):
-            return "Speechify is set to another language", False
-        vid = SP_VOICES[vkey]["id"] if vkey in SP_VOICES else ""
-        return synth_unit_speechify(sent, vid, mp3, js), True
-    if eng == "google":
-        if vkey in VOICE_BY_VKEY:
-            locale = "-".join(VOICE_BY_VKEY[vkey][0].split("-")[:2])
-        elif lang == "hr":
-            locale = "hr"
-        else:
-            locale = "en-US" if load_state().get("spAccent") == "us" else "en-GB"
-        return synth_unit_google(sent, locale, mp3, js), True
-    return "unknown engine", False
-
-def fb_paths(tid, vkey, idx, eng, make=False):
-    mp3, js = unit_paths(tid, vkey, idx)
-    d = os.path.dirname(mp3) + "__fb-" + eng
-    if make:                    # only when a stand-in is about to be written
-        os.makedirs(d, exist_ok=True)
-    return os.path.join(d, os.path.basename(mp3)), os.path.join(d, os.path.basename(js))
-
-def is_fallback_clip(path):
-    return "__fb-" in os.path.basename(os.path.dirname(path or ""))
-
-
-# ---------- per-sentence generation, guarded so we never synth twice ----------
-_gen_locks = {}
-_gen_guard = threading.Lock()
-
-def _lock_for(key):
-    with _gen_guard:
-        lk = _gen_locks.get(key)
-        if lk is None:
-            lk = threading.Lock(); _gen_locks[key] = lk
-        return lk
-
-def ensure_unit(tid, vkey, idx):
-    """Make sure sentence (tid,vkey,idx) has an mp3 + bounds json. Returns
-    (mp3_path, json_path, error). Units cached before v11 get their timing
-    upgraded to waveform-measured times the first time they are used."""
-    if vkey == SP_SEAT_VKEY:
-        pass                       # always valid: it resolves per request
-    elif vkey not in VKEYS and vkey not in SP_VOICES:
-        # A Speechify voice the catalogue has not been asked for yet this run
-        # (a resume, say). Rebuild the catalogue once and look again.
-        if vkey.startswith("sp_"):
-            st = load_state()
-            sp_catalogue(st.get("spAccent", "uk"))
-            if vkey not in SP_VOICES:
-                for acc in SP_ACCENT_KEYS:
-                    sp_catalogue(acc)
-                    if vkey in SP_VOICES:
-                        break
-        if vkey not in VKEYS and vkey not in SP_VOICES:
-            return None, None, "bad voice"
-    mp3, js = unit_paths(tid, vkey, idx)
-    if os.path.isfile(mp3) and os.path.isfile(js):
-        refine_unit_json(mp3, js)
-        return mp3, js, ""
-    lk = _lock_for((tid, vkey, idx))
-    with lk:
-        if os.path.isfile(mp3) and os.path.isfile(js):
-            refine_unit_json(mp3, js)
-            return mp3, js, ""
-        payload = text_payload(tid)
-        if idx < 0 or idx >= payload["count"]:
-            return None, None, "out of range"
-        sent = payload["sentences"][idx]
-        # the standing key and a named Speechify voice both go to Speechify;
-        # sp_voice_for reads the language and the seats afresh, so the
-        # sentence is spoken by whoever is chosen NOW
-        primary = "speechify" if (vkey == SP_SEAT_VKEY or vkey in SP_VOICES) else "edge"
-        chain = [primary] + FALLBACK_ORDER[primary]
-        edge_heal("daily look", 86400)
-        # The clip and its word times arrive as two requests. A stand-in made
-        # a moment ago answers the second one too, so the times never belong
-        # to a different voice than the sound.
-        for eng in chain[1:]:
-            fm, fj = fb_paths(tid, vkey, idx, eng)
-            if os.path.isfile(fm) and os.path.isfile(fj) and (
-                    engine_down(primary) or time.time() - os.path.getmtime(fm) < 60):
-                return fm, fj, ""
-        # Engines that failed a moment ago go to the back, not out: when
-        # everything is failing, everything is still tried.
-        chain.sort(key=engine_down)
-        errs = []
-        for eng in chain:
-            om, oj = (mp3, js) if eng == primary else fb_paths(tid, vkey, idx, eng, make=True)
-            err, applies = synth_as(eng, sent, vkey, om, oj)
-            if not err:
-                if eng != primary:
-                    engine_log("sentence: %s for %s (%s)" % (
-                        eng, primary, "; ".join(errs) or primary + " was down"))
-                    try:
-                        d = json.load(open(oj, encoding="utf-8"))
-                        d["fb"] = eng
-                        d["fbFrom"] = primary
-                        json.dump(d, open(oj, "w", encoding="utf-8"), ensure_ascii=False)
-                    except Exception:
-                        pass
-                return om, oj, ""
-            if applies:
-                _down[eng] = time.time() + ENGINE_DOWN_FOR
-                errs.append("%s: %s" % (eng, err))
-        return None, None, "; ".join(errs) or "no engine could speak this"
-
-# ---------- state ----------
-_DEFAULT_STATE = {"voice": 1, "speed": 1.0, "volume": 100, "gap": 0.0, "lag": 0.0,
-                  "wgap": 0.0,
-                  "engine": "edge", "spAccent": "uk", "spVkey": "",
-                  "spSet": 0, "bothEngines": False,
-                  "floatPaste": True, "floatFull": True, "ffX": 0.82, "ffY": 0.58,
-                  "floatSwap": True, "fsX": 0.82, "fsY": 0.44, "adbMode": True, "voiceBar": True,
-                  "spPicked": None, "fullOnPaste": False, "hideTabs": True, "pane": "app",
-                  "croVoice": "lesya", "engVoice": "beatrice_32", "lang": "eng", "langAuto": "eng", "wtime": True,
-                  "mode": "read",
-                  "fpX": 0.82, "fpY": 0.72,
+_DEFAULT_STATE = {"volume": 100, "floatPaste": True, "floatFull": True, "ffX": 0.82, "ffY": 0.58,
+                  "floatSwap": True, "swapIsPlay": True, "fsX": 0.82, "fsY": 0.44, "fpX": 0.82, "fpY": 0.72,
+                  "adbMode": True, "fullOnPaste": False, "hideTabs": True, "mode": "read", "resume": True,
                   "loop": False, "autoplay": False, "size": 13, "focus": False,
-                  "theme": "night", "font": "sans", "lineheight": 3,
-                  "wordhl": True, "wordoffsets": {}, 
+                  "theme": "night", "font": "sans", "lineheight": 3, "wordhl": True,
                   "rgbSent": [255, 217, 59], "rgbWord": [226, 59, 78],
-                  "rgbFont": [255, 255, 255], "rgbText": None,
-                  "enabledLangs": list(DEFAULT_LANGS)}
+                  "rgbFont": [255, 255, 255], "rgbText": None}
 
 def load_state():
     st = dict(_DEFAULT_STATE)
@@ -3892,8 +1218,6 @@ def load_state():
     if not st.get("_wseed4"):           # word highlight is on by default now
         st["wordhl"] = True
         st["_wseed4"] = True
-    if not isinstance(st.get("wordoffsets"), dict):
-        st["wordoffsets"] = {}
     # Everything that reaches this comes from a browser, and a browser can be
     # a corrupted beacon or somebody with the console open. A negative speed
     # is not a preference, it is a broken player.
@@ -3905,8 +1229,6 @@ def load_state():
         st[key] = max(lo, min(hi, v))
     # the same limits the player itself uses, or the server would quietly
     # shrink a size the browser considers perfectly legal
-    _num("lag", 0.0, 3.0, 0.0)
-    _num("speed", 0.5, 3.0, 1.0)
     _num("volume", 0, 100, 100, 0)
     # two decimals, not zero: a pinch leaves the size between two steps,
     # and rounding it here would undo the gesture on the next page load
@@ -3914,25 +1236,6 @@ def load_state():
     _num("size", 1, 14, 2, 2)
     _num("lineheight", 1.0, 3.0, 1.6)
     st["volume"] = int(st["volume"])
-    # v3: the pause between WORDS. It is a real pause of the clip inside the
-    # quiet the voice already leaves, so it only ever runs upward from zero:
-    # there is no such thing as less silence than the voice recorded. Up to
-    # two whole seconds, in twentieths, like everything else on the bar.
-    try:
-        st["wgap"] = max(0.0, min(2.0, round(float(st.get("wgap", 0.0)), 2)))
-    except (TypeError, ValueError):
-        st["wgap"] = 0.0
-    # None = never chosen, [] = chosen to be none. Anything else is nonsense
-    # and becomes None so the app can offer a starting set again.
-    sp = st.get("spPicked")
-    if sp is not None and not isinstance(sp, list):
-        st["spPicked"] = None
-    elif isinstance(sp, list):
-        st["spPicked"] = [str(x) for x in sp if isinstance(x, str)]
-    # A font or a pane that no longer exists must not survive on disk. The
-    # client copes with either, but a stored value nobody recognises is a
-    # small lie that outlives the release that made it.
-    st["wtime"] = bool(st.get("wtime", True))
     # Both floaters: the switch is a yes or no, and the remembered corner is a
     # FRACTION of the screen. Anything else arriving here would be placed by
     # the browser as a pixel offset of NaN, which puts the button nowhere at
@@ -3941,15 +1244,9 @@ def load_state():
     st["floatPaste"] = bool(st.get("floatPaste", True))
     st["floatSwap"] = bool(st.get("floatSwap", True))
     st["adbMode"] = bool(st.get("adbMode", True))
-    # Keys from features that no longer exist are dropped rather than carried
-    # forever. A settings file that still names a switch nobody can see is a
-    # small lie, and the next person to read it will wonder what it does.
-    # ONLY keys that are dead on BOTH sides. A key the client still writes
-    # would be dropped here and written again on the next save, which is a
-    # loop that does nothing and looks like a bug to whoever finds it. So
-    # spPicked, wgap and aimeta stay: the client still persists all three.
-    for _dead in ("bgResume", "swipeRev", "tapPaste"):
-        st.pop(_dead, None)
+    # Only what the page still uses is kept: how the voice reads belongs to the
+    # speech engine, which remembers it itself (voice_prefs.json).
+    st = {k: v for k, v in st.items() if k in _DEFAULT_STATE or k == "_wseed4"}
     for _k, _d in (("ffX", 0.82), ("ffY", 0.58), ("fpX", 0.82), ("fpY", 0.72),
                    ("fsX", 0.82), ("fsY", 0.44)):
         try:
@@ -3959,37 +1256,11 @@ def load_state():
         if _v != _v:                      # NaN is never equal to itself
             _v = _d
         st[_k] = max(0.0, min(1.0, _v))
-    if st.get("lang") not in ("eng", "hr", "auto"):
-        st["lang"] = "eng"
-    if st.get("langAuto") not in ("eng", "hr"):
-        st["langAuto"] = "eng"
-    if st.get("croVoice") not in [c["id"] for c in CRO_VOICES]:
-        st["croVoice"] = CRO_DEFAULT
-    if st.get("engVoice") not in [c["id"] for c in ENG_VOICES]:
-        st["engVoice"] = ENG_DEFAULT
     if st.get("font") not in ("sans", "book", "serif", "mono"):
         st["font"] = "sans"
-    if st.get("pane") not in ("edge", "speechify", "app"):
-        st["pane"] = "app"
     # read is the only mode; text and edit were removed with their buttons
     if st.get("mode") != "read":
         st["mode"] = "read"          # edit is never restored
-    if st.get("engine") not in ("edge", "speechify"):
-        st["engine"] = "edge"
-    if st.get("spAccent") not in SP_ACCENT_KEYS:
-        st["spAccent"] = SP_ACCENT_KEYS[0]
-    try:
-        st["spSet"] = max(0, int(st.get("spSet", 0)))
-    except (TypeError, ValueError):
-        st["spSet"] = 0
-    # Gap between sentences runs -1.0 to 3.0 seconds. A negative gap is an
-    # overlap: the next sentence starts that much before the current one has
-    # finished, which closes the seam between sentences completely. Two
-    # decimals, because the control on the player steps in twentieths.
-    try:
-        st["gap"] = max(-1.0, min(3.0, round(float(st.get("gap", 0.0)), 2)))
-    except (TypeError, ValueError):
-        st["gap"] = 0.0
     def _clamp_rgb(v, d):
         if not (isinstance(v, list) and len(v) == 3):
             return list(d)
@@ -4006,15 +1277,6 @@ def load_state():
     st["rgbFont"] = _clamp_rgb(st.get("rgbFont"), [255, 255, 255])
     rt = st.get("rgbText")
     st["rgbText"] = _clamp_rgb(rt, None) if isinstance(rt, list) and len(rt) == 3 else None
-    # keep only real language keys, in catalog order. An empty list is allowed
-    # (the user may choose zero languages); only a missing/invalid value falls
-    # back to the default pair.
-    valid = [lg["key"] for lg in LANGS]
-    en = st.get("enabledLangs")
-    if isinstance(en, list):
-        st["enabledLangs"] = [k for k in valid if k in set(en)]
-    else:
-        st["enabledLangs"] = list(DEFAULT_LANGS)
     return st
 
 def save_state(st):
@@ -4043,320 +1305,10 @@ def save_state(st):
     except Exception:
         pass
     return cur
+import voice_host
 
-
-# ===========================================================================
-# v2 additions: mp3 duration, one-file karaoke export (mp3 + txt + json),
-# an offline library scanner, and the key rings
-# router used for optional titles and summaries in the archive.
-# ===========================================================================
-
-# ---------- mp3 duration (ffprobe first, then a pure-python frame sum) ------
-_BR_V1L3 = [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0]
-_BR_V2L3 = [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0]
-_SR_TAB  = {0:{0:11025,1:12000,2:8000}, 3:{0:44100,1:48000,2:32000},
-            2:{0:22050,1:24000,2:16000}}  # index by (version_bits) then sr_index
-
-def _mp3_duration_frames(path):
-    """Sum MPEG audio frame durations. Handles MPEG-1/2/2.5 Layer III, which is
-    what edge-tts emits (24 kHz mono => MPEG-2 Layer III)."""
-    try:
-        data = open(path, "rb").read()
-    except Exception:
-        return None
-    n = len(data); i = 0
-    # skip an ID3v2 tag if present
-    if data[:3] == b"ID3" and n > 10:
-        size = ((data[6] & 0x7f) << 21) | ((data[7] & 0x7f) << 14) | \
-               ((data[8] & 0x7f) << 7) | (data[9] & 0x7f)
-        i = 10 + size
-    total = 0.0; frames = 0
-    while i + 4 <= n:
-        if data[i] != 0xFF or (data[i+1] & 0xE0) != 0xE0:
-            i += 1; continue
-        b1, b2 = data[i+1], data[i+2]
-        ver = (b1 >> 3) & 3          # 3=MPEG1, 2=MPEG2, 0=MPEG2.5
-        layer = (b1 >> 1) & 3        # 1 => Layer III
-        if layer != 1 or ver == 1:
-            i += 1; continue
-        br_i = (b2 >> 4) & 0xF
-        sr_i = (b2 >> 2) & 3
-        pad  = (b2 >> 1) & 1
-        if br_i == 0 or br_i == 15 or sr_i == 3:
-            i += 1; continue
-        br = (_BR_V1L3 if ver == 3 else _BR_V2L3)[br_i] * 1000
-        sr = _SR_TAB.get(ver, {}).get(sr_i)
-        if not sr or not br:
-            i += 1; continue
-        spf = 1152 if ver == 3 else 576          # samples per frame, Layer III
-        flen = int((spf // 8) * br / sr) + pad
-        if flen < 4:
-            i += 1; continue
-        total += spf / float(sr)
-        frames += 1
-        i += flen
-    return total if frames else None
-
-def mp3_duration(path):
-    # ffprobe is exact when present; the frame sum is a dependency-free fallback.
-    try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-             "-of", "csv=p=0", path],
-            capture_output=True, text=True, timeout=20)
-        v = float((out.stdout or "").strip())
-        if v > 0:
-            return v
-    except Exception:
-        pass
-    return _mp3_duration_frames(path)
-
-# Cheapest first. -latest aliases follow Google's newest tier so the ladder
-# keeps working as models come and go. The router only climbs when a cheaper
-# model fails validation, so easy jobs never touch a pricier model.
-def _safe_name(s):
-    s = re.sub(r"[^\w .()\-]+", "_", s or "").strip()
-    return s[:60] or "export"
-
-def _load_tok(js_path):
-    try:
-        return json.load(open(js_path, encoding="utf-8"))
-    except Exception:
-        return {"tokens": [], "bounds": [], "total": 0.0}
-
-def build_trio(tid, vkey, timing="edge", use_ai_meta=False, force=False):
-    """Produce the offline export: one small mp3 clip per sentence plus a txt
-    and a json manifest. There is NO stitched mp3. The Offline player lights up
-    the whole sentence and then plays that sentence's clip, so no cross-file
-    timing is ever needed and the highlight can never run off the end.
-
-    Word times inside a clip are relative to that clip (it starts at zero) and,
-    when ffmpeg is present, they are the v11 waveform-measured times: pinned to
-    the real decoded audio of that very clip (timing_source "pcm" in the
-    manifest). Without ffmpeg they fall back to the engine's reported times.
-    The `timing` argument is kept for older clients and ignored. Re-exporting
-    the same title in the same voice is skipped unless forced, so a double tap
-    does not resynthesise."""
-    if vkey not in VKEYS and vkey not in SP_VOICES:
-        return None, "bad voice"
-    payload = text_payload(tid)
-    sentences = payload["sentences"]
-    if not sentences:
-        return None, "That text is empty."
-    if vkey in SP_VOICES:
-        vname = SP_VOICES[vkey]["name"]
-        vlang = SP_VOICES[vkey]["accent"]
-    else:
-        vname = VOICE_BY_VKEY[vkey][1]
-        vlang = VOICE_BY_VKEY[vkey][2]
-
-    app_title = payload["title"] or "Untitled"
-    base = _safe_name("%s (%s)" % (app_title, vname))
-    d = export_dir()
-    clip_dir = os.path.join(d, base)            # sentence clips live in here
-    txt_out = os.path.join(d, base + ".txt")
-    json_out = os.path.join(d, base + ".json")
-
-    # dedup: same title + same voice already fully exported -> skip
-    if not force and os.path.isfile(json_out):
-        try:
-            prev = json.load(open(json_out, encoding="utf-8"))
-            if prev.get("schema") == MANIFEST_SCHEMA and prev.get("vkey") == vkey:
-                clips = prev.get("sentences", [])
-                if clips and all(os.path.isfile(os.path.join(clip_dir,
-                        s.get("clip", ""))) for s in clips):
-                    return {"base": base, "txt": txt_out, "json": json_out,
-                            "already": True,
-                            "timing_source": prev.get("timing_source", "edge"),
-                            "voice": vname}, ""
-        except Exception:
-            pass
-
-    os.makedirs(clip_dir, exist_ok=True)
-    timing_source = "edge"
-    sent_objs = []
-    duration = 0.0
-
-    # --- one clip per sentence: synth, cache, copy into the export folder -----
-    for i, sent in enumerate(sentences):
-        mp3, js, err = ensure_unit(tid, vkey, i)
-        if err:
-            return None, "Sentence %d failed: %s" % (i + 1, err)
-        clip_name = "s%04d.mp3" % i
-        try:
-            shutil.copyfile(mp3, os.path.join(clip_dir, clip_name))
-        except Exception as e:
-            return None, "Could not write clip %d: %s" % (i + 1, e)
-        tok = _load_tok(js)
-        toks = tok.get("tokens") or []
-        total_rel = tok.get("total") or 0.0
-        # timing measured from the decoded waveform (v11) is the truth; the
-        # mp3 frame parser is only the fallback when ffmpeg was unavailable
-        if tok.get("engine") in ("pcm", "pcm2") and total_rel > 0:
-            dur = total_rel
-            timing_source = "pcm"
-        else:
-            dur = mp3_duration(mp3)
-            if not dur or dur <= 0:
-                dur = (total_rel or 0.0) + 0.25
-
-        words = []
-        for t in toks:
-            wt = float(t.get("t", 0.0))
-            wd = float(t.get("d", t.get("t", 0.0)))
-            if wd <= wt:
-                wd = wt + 0.08
-            if wd > dur:
-                wd = dur
-            words.append({"s": t.get("s", 0), "e": t.get("e", 0),
-                          "t": round(wt, 3), "d": round(wd, 3)})
-        sent_objs.append({"i": i, "text": sent, "clip": clip_name,
-                          "dur": round(dur, 3), "words": words,
-                          "sil": tok.get("sil") or measure_silence(mp3)})
-        duration += dur
-
-    ai_title = ""; summary = ""
-    if False:
-        obj, merr = (None, "")
-        if obj:
-            ai_title = obj["ai_title"]; summary = obj["summary"]
-
-    open(txt_out, "w", encoding="utf-8").write("\n".join(sentences) + "\n")
-    manifest = {
-        "schema": MANIFEST_SCHEMA,
-        "title": app_title, "ai_title": ai_title, "summary": summary,
-        "voice": vname, "vkey": vkey, "lang": vlang,
-        "created": int(time.time()),
-        "duration": round(duration, 3),
-        "clipdir": base, "text": base + ".txt",
-        "timing_source": timing_source,
-        "sentences": sent_objs,
-    }
-    json.dump(manifest, open(json_out, "w", encoding="utf-8"), ensure_ascii=False)
-    return {"base": base, "txt": txt_out, "json": json_out,
-            "already": False, "timing_source": timing_source, "voice": vname}, ""
-
-# ---------- offline library: recognise the mp3 + txt + json trio -----------
-def _offline_base(name):
-    """Sanitise an offline manifest name to a bare, existing base in the export
-    folder (blocks path traversal)."""
-    name = os.path.basename(name or "")
-    if name.endswith(".json"):
-        name = name[:-5]
-    d = export_dir()
-    js = os.path.join(d, name + ".json")
-    if os.path.isfile(js):
-        return name, d, js
-    return None, d, None
-
-OFFPOS_FILE = os.path.join(WEB_DIR, "offline_pos.json")
-def _load_pos():
-    try:
-        return json.load(open(OFFPOS_FILE, encoding="utf-8"))
-    except Exception:
-        return {}
-def offline_get_pos(name):
-    return float(_load_pos().get(os.path.basename(name or ""), 0) or 0)
-def offline_set_pos(name, pos):
-    d = _load_pos(); d[os.path.basename(name or "")] = round(float(pos or 0), 2)
-    try:
-        os.makedirs(WEB_DIR, exist_ok=True)
-        json.dump(d, open(OFFPOS_FILE, "w", encoding="utf-8"))
-    except Exception:
-        pass
-
-def _offline_clip_path(name, idx):
-    """Resolve one sentence clip for a manifest, blocking path traversal.
-    Returns the on-disk mp3 path or None."""
-    base, d, js = _offline_base(name)
-    if not base:
-        return None
-    try:
-        m = json.load(open(js, encoding="utf-8"))
-    except Exception:
-        return None
-    sents = m.get("sentences") or []
-    if idx < 0 or idx >= len(sents):
-        return None
-    clip = os.path.basename(sents[idx].get("clip", "") or "")
-    if not clip:
-        return None
-    clipdir = os.path.basename(m.get("clipdir", base) or base)
-    p = os.path.join(d, clipdir, clip)
-    return p if os.path.isfile(p) else None
-
-def offline_list():
-    d = export_dir()
-    out = []
-    for fn in (os.listdir(d) if os.path.isdir(d) else []):
-        if not fn.endswith(".json"):
-            continue
-        base = fn[:-5]
-        js = os.path.join(d, fn)
-        try:
-            m = json.load(open(js, encoding="utf-8"))
-        except Exception:
-            continue
-        schema = m.get("schema")
-        sents = m.get("sentences") or []
-        if schema == MANIFEST_SCHEMA:
-            clipdir = os.path.join(d, os.path.basename(m.get("clipdir", base)))
-            ready = bool(sents) and all(
-                os.path.isfile(os.path.join(clipdir,
-                    os.path.basename(s.get("clip", "") or "x")))
-                for s in sents)
-            legacy = False
-        elif schema == MANIFEST_SCHEMA_LEGACY:
-            # old single-file export: still shown, but must be re-exported to
-            # play with the new one-sentence-at-a-time engine
-            ready = False
-            legacy = True
-        else:
-            continue
-        out.append({"name": base, "title": m.get("title", base),
-                    "ai_title": m.get("ai_title", ""),
-                    "summary": m.get("summary", ""),
-                    "voice": m.get("voice", ""),
-                    "duration": m.get("duration", 0),
-                    "created": m.get("created", 0),
-                    "count": len(sents),
-                    "ready": ready, "legacy": legacy})
-    out.sort(key=lambda x: x.get("created", 0), reverse=True)
-    return out
-
-def offline_delete(name):
-    """Remove one export: its manifest, txt, clip folder, and any legacy mp3.
-    Only touches files inside the export folder (path traversal blocked)."""
-    base = os.path.basename(name or "")
-    if base.endswith(".json"):
-        base = base[:-5]
-    if not base:
-        return False
-    d = export_dir()
-    js = os.path.join(d, base + ".json")
-    clipdir = base
-    try:
-        m = json.load(open(js, encoding="utf-8"))
-        clipdir = os.path.basename(m.get("clipdir", base) or base)
-    except Exception:
-        pass
-    for p in (js, os.path.join(d, base + ".txt"), os.path.join(d, base + ".mp3")):
-        try:
-            if os.path.isfile(p):
-                os.remove(p)
-        except Exception:
-            pass
-    folder = os.path.join(d, clipdir)
-    if os.path.isdir(folder) and os.path.dirname(folder) == d:
-        shutil.rmtree(folder, ignore_errors=True)
-    # clear any saved resume position
-    try:
-        pos = _load_pos(); pos.pop(base, None)
-        json.dump(pos, open(OFFPOS_FILE, "w", encoding="utf-8"))
-    except Exception:
-        pass
-    return True
 app = Flask(__name__, static_folder=None)
+voice_host.mount(app)      # reading aloud: the Ebook Reader engine's own messages
 
 @app.after_request
 def _no_cache_html(resp):
@@ -4371,94 +1323,6 @@ def index():
 @app.route("/static/<path:fn>")
 def static_files(fn):
     return send_from_directory(STATIC_DIR, fn)
-
-@app.route("/api/voices")
-def api_voices():
-    """Edge voices only. Speechify has its own route because its four are
-    fetched live from the account rather than baked into this file."""
-    out = [{"id": i, "vkey": v[4], "name": v[1], "lang": v[2], "sex": v[3],
-            "engine": "edge", "label": voice_label(v[2], v[3])}
-           for i, v in sorted(VOICES.items())]
-    return jsonify(out)
-
-
-def _sp_payload(accent, refresh=False):
-    voices, err = sp_catalogue(accent, refresh=refresh)
-    entries = sp_load_keys()
-    dead = sp_fail_load()
-    live = [e for e in entries if sp_fingerprint(e["key"]) not in dead]
-    cur, cur_label = sp_current()
-    use = sp_use_load()
-    failed = []
-    for e in entries:
-        fp = sp_fingerprint(e["key"])
-        if fp in dead:
-            rec = dead[fp]
-            failed.append({"fp": fp, "mask": rec.get("mask", ""),
-                           "label": e.get("label") or rec.get("label", ""),
-                           "reason": rec.get("reason", ""), "at": rec.get("at", 0)})
-    # a key condemned and then struck from the file still deserves a line
-    known = {sp_fingerprint(e["key"]) for e in entries}
-    for fp, rec in dead.items():
-        if fp not in known:
-            failed.append({"fp": fp, "mask": rec.get("mask", ""),
-                           "label": rec.get("label", ""), "reason": rec.get("reason", ""),
-                           "at": rec.get("at", 0), "gone": True})
-    return {"accent": accent,
-            "accents": SP_ACCENTS,
-            "perSet": SP_PER_SET,
-            "sets": (len(voices) + SP_PER_SET - 1) // SP_PER_SET,
-            "voices": [{"id": v["fid"], "vkey": v["vkey"], "name": v["name"],
-                        "sex": v["sex"], "tone": v.get("tone", ""),
-                        "accent": v["accent"], "engine": "speechify",
-                        "label": v["label"]} for v in voices],
-            "keys": len(entries),
-            "live": len(live),
-            "failed": failed,
-            "keyList": [{"fp": sp_fingerprint(e["key"]),
-                         "mask": sp_mask(e["key"]),
-                         "label": e.get("label", ""),
-                         "strong": bool(e.get("strong", True)),
-                         "dead": sp_fingerprint(e["key"]) in dead,
-                         "using": e["key"] == cur,
-                         "chars": int((use.get(sp_fingerprint(e["key"])) or {}).get("chars", 0)),
-                         "calls": int((use.get(sp_fingerprint(e["key"])) or {}).get("calls", 0))}
-                        for e in entries],
-            "charsTotal": sum(int((v or {}).get("chars", 0)) for v in use.values()),
-            "ready": bool(cur),
-            "using": sp_mask(cur),
-            "usingLabel": cur_label,
-            "error": err or _sp_err}
-
-
-# ---------- reaching the rest of the phone ----------
-# A page in a browser cannot touch another app, and neither can Termux by
-# itself: Android only accepts a media command from a process holding shell
-# privileges. There are two ways to get those without root, both of which the
-# phone's own Developer options provide, and both of which need doing once per
-# reboot rather than once per lifetime:
-#
-#   Shizuku   an app that holds an ADB-started service and lends it out. Its
-#             `rish` shell runs anything at shell privilege. Best route: it
-#             survives Wi-Fi changes because the service is already running.
-#
-#   self-ADB  Termux's own adb connecting to the phone it is running on, over
-#             Wireless debugging. Inside Termux the address is always
-#             127.0.0.1, so only the port matters.
-#
-# Rather than guess which one this phone has, try them in order and remember
-# whichever answers. `cmd media_session dispatch` is preferred over a key
-# press everywhere it exists, because it speaks to the media session itself
-# instead of throwing a key at whatever happens to be listening.
-# The media keys are gone. Asking Android to restart another player was a
-# whole feature built on a privileged shell, and Baba does not want it: the
-# half that mattered was always free, since this app taking the audio focus
-# stops the other player by itself. What remains of that work is the shell
-# runner below, which the app switcher uses.
-_MK_GONE_DISPATCH = {"play": "play", "pause": "pause", "toggle": "play-pause",
-               "next": "next", "previous": "previous", "stop": "stop"}
-_MK_GONE_KEYCODE = {"play": "126", "pause": "127", "toggle": "85",
-              "next": "87", "previous": "88", "stop": "86"}
 
 
 def _mk_ok(p):
@@ -4536,233 +1400,6 @@ def browser_pref():
     return "auto" if v == "auto" else "chrome"
 
 
-# ---------- hearing a voice before choosing it ----------
-# A name in a list says nothing about what a voice sounds like, and with 963
-# of them that is the whole difficulty. So tapping one in Settings makes it
-# introduce itself.
-#
-# Deliberately NOT routed through the library: a preview is not a text Marko
-# saved and has no business appearing in his Archive. Its own folder, its own
-# cache, one file per voice, made once and kept. Wiped by Forget along with
-# everything else Speechify.
-PREVIEW_DIR = os.path.join(WEB_DIR, "preview")
-PREVIEW_LINE = "This is %s. Hi there."
-
-
-def preview_name(vkey):
-    if vkey in SP_VOICES:
-        return SP_VOICES[vkey]["name"]
-    if vkey in VOICE_BY_VKEY:
-        return VOICE_BY_VKEY[vkey][1]
-    return None
-
-
-@app.route("/api/preview_v/<vid>")
-def api_preview_v(vid):
-    """A voice says its own name.
-
-    Ported from TTT_MINI: "Hi, I am Lesya" tells him the accent, the pace and
-    the warmth in four words, and ties the sound to the row he is looking at,
-    which a neutral sentence would not."""
-    v = None
-    for t in (CRO_VOICES, ENG_VOICES):
-        for c in t:
-            if c["id"] == vid:
-                v = c
-                break
-        if v:
-            break
-    if not v:
-        return jsonify({"error": "unknown voice"}), 404
-    hr = any(c["id"] == vid for c in CRO_VOICES) and request.args.get("hr") == "1"
-    line = ("Bok, ja sam %s. \u010citam hrvatski." % v["name"]) if hr \
-        else ("Hi, I am %s." % v["name"])
-    safe = re.sub(r"[^A-Za-z0-9_]", "", vid)[:48] + ("_hr" if hr else "_en")
-    mp3 = os.path.join(PREVIEW_DIR, "v_" + safe + ".mp3")
-    if not os.path.exists(mp3) or os.path.getsize(mp3) < 400:
-        with _lock_for(("preview_v", safe)):
-            if not os.path.exists(mp3) or os.path.getsize(mp3) < 400:
-                os.makedirs(PREVIEW_DIR, exist_ok=True)
-                body, err = sp_call("/v1/audio/speech", payload={
-                    "input": line, "voice_id": vid, "audio_format": "mp3",
-                    "model": v["model"]}, timeout=120)
-                if body is None:
-                    return jsonify({"error": err or "Speechify failed"}), 502
-                try:
-                    audio = base64.b64decode(body.get("audio_data") or "")
-                except Exception:
-                    audio = b""
-                if not audio:
-                    return jsonify({"error": "no audio"}), 502
-                with open(mp3 + ".part", "wb") as f:
-                    f.write(audio)
-                os.replace(mp3 + ".part", mp3)
-                sp_note_usage(_sp_last, body.get("billable_characters_count"))
-    return send_file(mp3, mimetype="audio/mpeg")
-
-
-@app.route("/api/preview_hr/<vid>")
-def api_preview_hr(vid):
-    """One fixed Croatian sentence, so the two can be compared by ear without
-    leaving Settings. It exercises every sound English gets wrong."""
-    if not any(c["id"] == vid for c in CRO_VOICES):
-        return jsonify({"error": "unknown voice"}), 404
-    safe = re.sub(r"[^A-Za-z0-9_]", "", vid)[:48]
-    mp3 = os.path.join(PREVIEW_DIR, "hr_" + safe + ".mp3")
-    if not os.path.exists(mp3) or os.path.getsize(mp3) < 400:
-        with _lock_for(("preview_hr", safe)):
-            if not os.path.exists(mp3) or os.path.getsize(mp3) < 400:
-                os.makedirs(PREVIEW_DIR, exist_ok=True)
-                payload = {"input": CRO_SAMPLE, "voice_id": vid,
-                           "audio_format": "mp3", "model": SP_MODEL_MULTI}
-                body, err = sp_call("/v1/audio/speech", payload=payload, timeout=120)
-                if body is None:
-                    return jsonify({"error": err or "Speechify failed"}), 502
-                try:
-                    audio = base64.b64decode(body.get("audio_data") or "")
-                except Exception:
-                    audio = b""
-                if not audio:
-                    return jsonify({"error": "no audio"}), 502
-                with open(mp3 + ".part", "wb") as f:
-                    f.write(audio)
-                os.replace(mp3 + ".part", mp3)
-                sp_note_usage(_sp_last, body.get("billable_characters_count"))
-    return send_file(mp3, mimetype="audio/mpeg")
-
-
-@app.route("/api/keys/import", methods=["POST"])
-def api_keys_import():
-    """ONE picker for every key the app uses. No provider question is asked."""
-    f = request.files.get("file")
-    if not f:
-        return jsonify({"error": "no file"}), 400
-    raw = f.read().decode("utf-8", "replace")
-    return jsonify(route_import(raw))
-
-
-@app.route("/api/keys")
-def api_keys():
-    return jsonify({"keys": route_list()})
-
-
-@app.route("/api/groq/status")
-def api_groq_status():
-    ents = groq_entries(); dead = groq_dead()
-    strong = [e for e in ents if e.get("strong")]
-    live = [e for e in strong if _groq_fp(e["key"]) not in dead]
-    # The count reports REAL keys. A weak candidate that turned out to be a
-    # word from the file is not a dead key and is not counted as one.
-    return jsonify({
-        "total": len(strong), "live": len(live),
-        "dead": len(strong) - len(live),
-        "extra": len(ents) - len(strong),
-        "labels": [e.get("label", "") for e in strong],
-        "model": groq_model_saved(), "err": _groq_err,
-    })
-
-
-@app.route("/api/groq/keyfile", methods=["POST"])
-def api_groq_keyfile():
-    """Keys arrive as a file, never typed. Written 0600 and never echoed."""
-    f = request.files.get("file")
-    if not f:
-        return jsonify({"error": "no file"}), 400
-    raw = f.read().decode("utf-8", "replace")
-    try:
-        os.makedirs(WEB_DIR, exist_ok=True)
-        tmp = GROQ_KEYFILE + ".part"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(raw)
-        os.replace(tmp, GROQ_KEYFILE)
-        os.chmod(GROQ_KEYFILE, 0o600)
-    except Exception as e:
-        return jsonify({"error": str(e)[:80]}), 500
-    return jsonify({"ok": True, "keys": len(groq_keys())})
-
-
-@app.route("/api/groq/test", methods=["POST"])
-def api_groq_test():
-    """Prove the ring end to end on a sentence we already know the answer to."""
-    eng, model, err = groq_is_english("This is a plain English sentence.")
-    return jsonify({"ok": eng is True, "model": model, "err": err})
-
-
-@app.route("/api/lang/detect", methods=["POST"])
-def api_lang_detect():
-    data = request.get_json(force=True, silent=True) or {}
-    text = data.get("text") or ""
-    if not text and data.get("tid"):
-        try:
-            raw = lib_text(data["tid"]) or ""
-            text = " ".join(raw[a:b] for a, b in split_sentences(raw)[:5])
-        except Exception:
-            text = ""
-    eng, model, err = groq_is_english(text)
-    if eng is None:
-        # Nobody could be asked. Fall back to reading the text ourselves
-        # rather than guessing English and mangling a Croatian page.
-        guess = "hr" if looks_croatian(text) else "eng"
-        return jsonify({"lang": guess, "by": "local", "model": "", "err": err})
-    return jsonify({"lang": "eng" if eng else "hr", "by": "groq",
-                    "model": model, "err": ""})
-
-
-@app.route("/api/cro_voices")
-def api_cro_voices():
-    """Both lists, and which one is chosen in each."""
-    return jsonify({"cro": CRO_VOICES, "eng": ENG_VOICES,
-                    "croChosen": cro_voice_id(), "engChosen": eng_voice_id(),
-                    "voices": CRO_VOICES, "chosen": cro_voice_id(),
-                    "sample": CRO_SAMPLE})
-
-
-@app.route("/api/preview/<vkey>")
-def api_preview(vkey):
-    name = preview_name(vkey)
-    if name is None and vkey.startswith("sp_"):
-        # a Speechify voice from a page the catalogue has not built this run
-        st = load_state()
-        sp_catalogue(st.get("spAccent", "uk"))
-        if vkey not in SP_VOICES:
-            for acc in SP_ACCENT_KEYS:
-                sp_catalogue(acc)
-                if vkey in SP_VOICES:
-                    break
-        name = preview_name(vkey)
-    if name is None:
-        return jsonify({"error": "unknown voice"}), 404
-
-    safe = re.sub(r"[^A-Za-z0-9_]", "", vkey)[:48]
-    if not safe:
-        return jsonify({"error": "bad voice"}), 400
-    mp3 = os.path.join(PREVIEW_DIR, safe + ".mp3")
-    # A fast thumb taps four voices in a second, and without this two requests
-    # for the SAME voice both synthesise into the same path and one of them
-    # serves a half-written file. The article cache has always taken this lock;
-    # the preview simply forgot to, which cost five failures out of ten the
-    # first time it was tested under a real thumb.
-    if not os.path.exists(mp3) or os.path.getsize(mp3) < 400:
-        lk = _lock_for(("preview", safe))
-        with lk:
-            if not os.path.exists(mp3) or os.path.getsize(mp3) < 400:
-                try:
-                    os.makedirs(PREVIEW_DIR, exist_ok=True)
-                except Exception as e:
-                    return jsonify({"error": str(e)}), 500
-                line = PREVIEW_LINE % name
-                js = mp3 + ".json"
-                if vkey in SP_VOICES:
-                    err = synth_unit_speechify(line, SP_VOICES[vkey]["id"], mp3, js)
-                else:
-                    err = synth_unit(line, VOICE_BY_VKEY[vkey][0], mp3, js)
-                if err:
-                    return jsonify({"error": err}), 502
-    resp = send_file(mp3, mimetype="audio/mpeg", conditional=True)
-    resp.headers["Cache-Control"] = "private, max-age=604800"
-    return resp
-
-
 @app.route("/manifest.webmanifest")
 def api_manifest():
     """The only truly bulletproof way to be rid of the browser furniture.
@@ -4796,129 +1433,6 @@ def api_browser():
         except Exception as e:
             return jsonify({"error": str(e)}), 400
     return jsonify({"mode": browser_pref()})
-
-
-
-
-@app.route("/api/speechify/status")
-def api_sp_status():
-    st = load_state()
-    return jsonify(_sp_payload(st.get("spAccent", "uk")))
-
-
-@app.route("/api/speechify/accent", methods=["POST"])
-def api_sp_accent():
-    data = request.get_json(force=True, silent=True) or {}
-    acc = data.get("accent", "uk")
-    if acc not in SP_ACCENT_KEYS:
-        acc = SP_ACCENT_KEYS[0]
-    save_state({"spAccent": acc})
-    return jsonify(_sp_payload(acc))
-
-
-@app.route("/api/speechify/refresh", methods=["POST"])
-def api_sp_refresh():
-    """The one place that deliberately spends a request per key. Everywhere
-    else the ring learns a key is dead by simply using it."""
-    st = load_state()
-    counts = sp_test_all()
-    out = _sp_payload(st.get("spAccent", "uk"), refresh=True)
-    out["tested"] = counts
-    return jsonify(out)
-
-
-@app.route("/api/speechify/keys", methods=["POST"])
-def api_sp_keys():
-    """Take the key file. It is written into the app folder and never leaves
-    it, never appears in a response, and never goes back to the browser."""
-    raw = ""
-    f = request.files.get("file")
-    if f is not None:
-        raw = f.read().decode("utf-8", "replace")
-    else:
-        data = request.get_json(force=True, silent=True) or {}
-        raw = data.get("text", "")
-    # Accept on CANDIDATES, not on shape. Refusing a file because nothing in
-    # it starts with sk_ is the same mistake as discarding a key for its
-    # shape, one step earlier.
-    if not any(SP_MAYBE_RE.match(ln.strip()) for ln in raw.splitlines()):
-        return jsonify({"error": "nothing in that file looks like a key"}), 400
-    try:
-        os.makedirs(WEB_DIR, exist_ok=True)
-        with open(SPEECHIFY_KEY_FILE, "w", encoding="utf-8") as fh:
-            fh.write(raw if raw.endswith("\n") else raw + "\n")
-        try:
-            os.chmod(SPEECHIFY_KEY_FILE, 0o600)
-        except Exception:
-            pass
-    except Exception as e:
-        return jsonify({"error": "could not save the keys: %s" % e}), 400
-    with _sp_lock:
-        globals()["_sp_key"] = None
-    st = load_state()
-    return jsonify(_sp_payload(st.get("spAccent", "uk"), refresh=True))
-
-
-@app.route("/api/speechify/revive", methods=["POST"])
-def api_sp_revive():
-    """Clear a dead mark. For a key that was only suspended, not revoked."""
-    data = request.get_json(force=True, silent=True) or {}
-    sp_revive(str(data.get("fp", "")))
-    with _sp_lock:
-        globals()["_sp_key"] = None
-    st = load_state()
-    return jsonify(_sp_payload(st.get("spAccent", "uk")))
-
-
-@app.route("/api/speechify/drop", methods=["POST"])
-def api_sp_drop():
-    """Strike a dead key out of the file for good, so it is never read again."""
-    data = request.get_json(force=True, silent=True) or {}
-    sp_drop(str(data.get("fp", "")))
-    with _sp_lock:
-        globals()["_sp_key"] = None
-    st = load_state()
-    return jsonify(_sp_payload(st.get("spAccent", "uk")))
-
-
-@app.route("/api/speechify/forget", methods=["POST"])
-def api_sp_forget():
-    global SP_VOICES
-    try:
-        for f in os.listdir(PREVIEW_DIR):
-            if f.startswith("sp_"):
-                os.remove(os.path.join(PREVIEW_DIR, f))
-    except Exception:
-        pass
-    for p in (SPEECHIFY_KEY_FILE, SP_CACHE_FILE, SP_FAIL_FILE, SP_USE_FILE):
-        try:
-            os.remove(p)
-        except Exception:
-            pass
-    with _sp_lock:
-        globals()["_sp_key"] = None
-    SP_VOICES = {}
-    st = load_state()
-    return jsonify(_sp_payload(st.get("spAccent", "uk")))
-
-
-@app.route("/api/langs")
-def api_langs():
-    """Full language catalogue for the Settings checkbox list. Each entry
-    carries its two voices (with the flat ids the picker uses) and, where a
-    voice can also stand in for a dialect or related tongue, a "uses" string
-    shown as a 'Can be used for:' line."""
-    out = []
-    by_key_voices = {}
-    for vid, v in sorted(VOICES.items()):
-        by_key_voices.setdefault(v[2], []).append(
-            {"id": vid, "name": v[1], "sex": v[3], "vkey": v[4]})
-    for lg in LANGS:
-        out.append({"key": lg["key"], "label": lg["label"],
-                    "native": lg.get("native", ""),
-                    "uses": lg.get("uses", ""),
-                    "voices": by_key_voices.get(lg["key"], [])})
-    return jsonify({"langs": out, "default": list(DEFAULT_LANGS)})
 
 @app.route("/api/appswitch/status")
 def api_appswitch_status():
@@ -5035,292 +1549,6 @@ def api_library_delete_all():
     n = 0
     for m in lib_list():
         lib_delete(m["id"]); n += 1
-    return jsonify({"ok": True, "deleted": n})
-
-@app.route("/api/engines")
-def api_engines():
-    """What is up, what is down, and what the last self-repair did."""
-    try:
-        heal = json.load(open(HEAL_FILE, encoding="utf-8"))
-    except Exception:
-        heal = None
-    now = time.time()
-    return jsonify({"edgeTts": edge_version(),
-                    "down": {k: round(v - now) for k, v in _down.items() if v > now},
-                    "order": FALLBACK_ORDER, "lastHeal": heal})
-
-# SPEAK THIS, for other programs: Claude's talker sends its replies here so
-# that one app, with one fallback chain, is the voice of this phone. Croatian
-# is Edge's, English is Speechify's, and each falls back as a sentence does.
-# Nothing is saved to the library; the clip is returned and forgotten.
-SAY_ORDER = {"hr": ["edge", "google", "speechify"],
-             "eng": ["speechify", "edge", "google"]}
-
-@app.route("/api/say", methods=["POST"])
-def api_say():
-    data = request.get_json(force=True, silent=True) or {}
-    text = str(data.get("text") or "").strip()
-    if not text:
-        return jsonify({"error": "nothing to say"}), 400
-    lang = str(data.get("lang") or "auto").lower()
-    lang = "hr" if lang in ("hr", "cro") else "eng" if lang in ("en", "eng") else (
-        "hr" if looks_croatian(text) else "eng")
-    d = os.path.join(HOME, ".maread-web", "say")
-    os.makedirs(d, exist_ok=True)
-    base = os.path.join(d, uuid.uuid4().hex)
-    mp3, js = base + ".mp3", base + ".json"
-    chain = sorted(SAY_ORDER[lang], key=engine_down)
-    errs = []
-    _lang_force.v = lang
-    try:
-        for eng in chain:
-            vkey = SP_SEAT_VKEY if eng == "speechify" else ("hrF" if lang == "hr" else "ukF")
-            err, applies = synth_as(eng, text, vkey, mp3, js)
-            if not err:
-                if eng != SAY_ORDER[lang][0]:
-                    engine_log("say: %s for %s (%s)" % (
-                        eng, SAY_ORDER[lang][0],
-                        "; ".join(errs) or SAY_ORDER[lang][0] + " was down"))
-                audio = open(mp3, "rb").read()
-                resp = app.response_class(audio, mimetype="audio/mpeg")
-                resp.headers["X-Engine"] = eng
-                resp.headers["X-Lang"] = lang
-                # The words and when each is said ({s, e, t, d}: character
-                # offsets into the text as sent, seconds into the clip), for the
-                # subtitle overlay (Voice Engine Android). Base64 JSON, so any
-                # character survives a header. Only when asked: "words": true.
-                if data.get("words"):
-                    try:
-                        tok = json.load(open(js, encoding="utf-8")).get("tokens") or []
-                        resp.headers["X-Text"] = base64.b64encode(text.encode("utf-8")).decode("ascii")
-                        resp.headers["X-Words"] = base64.b64encode(json.dumps(
-                            tok, separators=(",", ":")).encode("utf-8")).decode("ascii")
-                    except Exception:
-                        pass
-                resp.headers["Cache-Control"] = "no-store"
-                return resp
-            if applies:
-                _down[eng] = time.time() + ENGINE_DOWN_FOR
-                errs.append("%s: %s" % (eng, err))
-    finally:
-        _lang_force.v = None
-        for f in (mp3, js, mp3 + ".part"):
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-    return jsonify({"error": "; ".join(errs) or "no engine could speak this"}), 502
-
-@app.route("/api/audio/<tid>/<vkey>/<int:idx>.mp3")
-def api_audio(tid, vkey, idx):
-    mp3, js, err = ensure_unit(tid, vkey, idx)
-    if err:
-        return jsonify({"error": err}), 400
-    resp = send_file(mp3, mimetype="audio/mpeg", conditional=True)
-    # The url carries the text id, the voice and the sentence number, so a clip
-    # at a given url never changes. Saying so removes the revalidation round
-    # trip the browser was making between every pair of sentences.
-    resp.headers["Cache-Control"] = "private, max-age=31536000, immutable"
-    if is_fallback_clip(mp3):
-        # a stand-in: the real voice must be asked for again next time
-        resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-@app.route("/api/bounds/<tid>/<vkey>/<int:idx>")
-def api_bounds(tid, vkey, idx):
-    mp3, js, err = ensure_unit(tid, vkey, idx)
-    if err:
-        return jsonify({"error": err}), 400
-    # LAYER 2. The clip exists and is about to be read, so this is the moment
-    # to ask Whisper where the words actually fall. Paid for once per sentence
-    # per voice: the answer is written into this same json. If there is no key,
-    # no network, or no answer, the engine's own marks stay exactly as they
-    # were and nothing is lost but precision.
-    if load_state().get("wtime", True) and groq_live():
-        try:
-            # Telling Whisper the language measurably improves its word
-            # timings. The voice knows it; the app's own setting is the
-            # fallback, and AUTO resolves to whatever it last decided.
-            # An Edge voice knows its own language; a Speechify voice does
-            # not, so the switch answers for it. Same authority either way.
-            lang = VKEY_LANG.get(vkey)
-            if lang:
-                lang = "hr" if lang == "hr" else "en"
-            else:
-                lang = "hr" if reading_lang() == "hr" else "en"
-            wt_apply(mp3, js, language=lang)
-        except Exception:
-            pass
-    try:
-        data = json.load(open(js, encoding="utf-8"))
-    except Exception:
-        data = {"tokens": []}
-    return jsonify(data)
-
-@app.route("/api/download_one", methods=["POST"])
-def api_download_one():
-    """Every sentence of a text, joined into ONE mp3.
-
-    The reader keeps its clips apart because it speaks one sentence at a time.
-    Keeping a reading means putting them back together.
-
-    ffmpeg is used when it is there, because it rewrites the frame headers and
-    the result seeks properly. Without it the frames are simply concatenated,
-    which every player will play from the start but some will seek badly in.
-    That is worth saying rather than pretending both paths are equal."""
-    data = request.get_json(force=True, silent=True) or {}
-    tid = str(data.get("tid") or "")
-    vkey = str(data.get("vkey") or "")
-    if not tid or not vkey:
-        return jsonify({"error": "nothing to save"}), 400
-    txt = lib_text(tid)
-    if not txt:
-        return jsonify({"error": "that text is gone"}), 404
-    spans = split_sentences(txt)
-    if not spans:
-        return jsonify({"error": "nothing to save"}), 400
-
-    parts = []
-    for i in range(len(spans)):
-        mp3, _js, err = ensure_unit(tid, vkey, i)
-        if err:
-            return jsonify({"error": "Sentence %d: %s" % (i + 1, err)}), 400
-        parts.append(mp3)
-
-    name = re.sub(r"[^A-Za-z0-9 _.-]", "", txt[:60]).strip()[:48] or "reading"
-    name = "%s.mp3" % name
-    ed = export_dir()
-    out = os.path.join(ed, name)
-    try:
-        os.makedirs(ed, exist_ok=True)
-    except Exception:
-        pass
-
-    joined = False
-    if shutil.which("ffmpeg"):
-        lst = out + ".txt"
-        try:
-            with open(lst, "w", encoding="utf-8") as f:
-                for p in parts:
-                    f.write("file '%s'\n" % p.replace("'", "'\\''"))
-            r = subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0",
-                                "-i", lst, "-c", "copy", out],
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=600)
-            joined = (r.returncode == 0 and os.path.exists(out)
-                      and os.path.getsize(out) > 1000)
-        except Exception:
-            joined = False
-        finally:
-            try:
-                os.remove(lst)
-            except Exception:
-                pass
-    if not joined:
-        try:
-            with open(out + ".part", "wb") as f:
-                for p in parts:
-                    with open(p, "rb") as g:
-                        shutil.copyfileobj(g, f)
-            os.replace(out + ".part", out)
-            joined = os.path.getsize(out) > 1000
-        except Exception as e:
-            return jsonify({"error": "could not join: %s" % str(e)[:60]}), 500
-    if not joined:
-        return jsonify({"error": "the joined file came out empty"}), 500
-    return jsonify({"ok": True, "file": name, "name": name,
-                    "sentences": len(parts), "bytes": os.path.getsize(out),
-                    "exact": bool(shutil.which("ffmpeg"))})
-
-
-@app.route("/api/download_one/<path:fn>")
-def api_download_one_get(fn):
-    """Hand the joined file to the browser as a normal download."""
-    safe = os.path.basename(fn)
-    p = os.path.join(export_dir(), safe)
-    if not os.path.exists(p):
-        return jsonify({"error": "not found"}), 404
-    return send_file(p, mimetype="audio/mpeg", as_attachment=True,
-                     download_name=safe)
-
-
-@app.route("/api/export", methods=["POST"])
-def api_export():
-    data = request.get_json(force=True, silent=True) or {}
-    tid = data.get("tid", ""); vkey = data.get("vkey", "ukF")
-    if vkey not in VKEYS and vkey not in SP_VOICES:
-        if vkey.startswith("sp_"):
-            sp_catalogue(load_state().get("spAccent", "uk"))
-        if vkey not in VKEYS and vkey not in SP_VOICES:
-            vkey = "ukF"
-    use_meta = bool(data.get("meta"))
-    force = bool(data.get("force"))
-    res, err = build_trio(tid, vkey, use_ai_meta=use_meta, force=force)
-    if err:
-        return jsonify({"error": err}), 400
-    return jsonify({"base": res["base"],
-                    "txt": res["txt"], "json": res["json"],
-                    "already": res.get("already", False),
-                    "timing_source": res.get("timing_source", "edge"),
-                    "voice": res.get("voice", ""),
-                    "dir": export_dir()})
-
-@app.route("/api/offline/pos/<name>")
-def api_offline_get_pos(name):
-    return jsonify({"pos": offline_get_pos(name)})
-
-@app.route("/api/offline/pos", methods=["POST"])
-def api_offline_set_pos():
-    data = request.get_json(force=True, silent=True) or {}
-    offline_set_pos(data.get("name", ""), data.get("pos", 0))
-    return jsonify({"ok": True})
-
-# ---------- offline reader (plays per-sentence clips, no synthesis) ----------
-@app.route("/api/offline/list")
-def api_offline_list():
-    return jsonify(offline_list())
-
-@app.route("/api/offline/open/<name>")
-def api_offline_open(name):
-    base, d, js = _offline_base(name)
-    if not base:
-        abort(404)
-    try:
-        return jsonify(json.load(open(js, encoding="utf-8")))
-    except Exception:
-        return jsonify({"error": "That manifest could not be read."}), 400
-
-@app.route("/api/offline/clip/<name>/<int:idx>.mp3")
-def api_offline_clip(name, idx):
-    p = _offline_clip_path(name, idx)
-    if not p:
-        abort(404)
-    resp = send_file(p, mimetype="audio/mpeg", conditional=True)
-    resp.headers["Cache-Control"] = "private, max-age=604800"
-    return resp
-
-@app.route("/api/offline/delete", methods=["POST"])
-def api_offline_delete():
-    data = request.get_json(force=True, silent=True) or {}
-    offline_delete(data.get("name", ""))
-    return jsonify({"ok": True})
-
-@app.route("/api/offline/delete_bulk", methods=["POST"])
-def api_offline_delete_bulk():
-    data = request.get_json(force=True, silent=True) or {}
-    names = data.get("names") or []
-    n = 0
-    for nm in names:
-        if offline_delete(nm):
-            n += 1
-    return jsonify({"ok": True, "deleted": n})
-
-@app.route("/api/offline/delete_all", methods=["POST"])
-def api_offline_delete_all():
-    n = 0
-    for m in offline_list():
-        if offline_delete(m["name"]):
-            n += 1
     return jsonify({"ok": True, "deleted": n})
 
 def _bg_wake_lock():
@@ -5530,7 +1758,7 @@ def _serve_with_keys():
 
 
 if __name__ == "__main__":
-    import logging, sys
+    import logging
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     try:
         import werkzeug.serving as _ws
@@ -5982,8 +2210,6 @@ body.mode-edit .doc.mdhidden{display:none}
   background:linear-gradient(rgba(190,130,235,.07),rgba(190,130,235,.07)),var(--panel)}
 .group.g-voice{--gc:var(--screen);
   background:linear-gradient(rgba(70,150,230,.07),rgba(70,150,230,.07)),var(--panel)}
-.group.g-groq{--gc:#e879f9}
-.group.g-keys{--gc:#fbbf24}
 .keylist{display:flex; flex-direction:column; gap:6px; margin-top:4px}
 .keyrow{display:flex; align-items:center; gap:8px; padding:8px 10px;
   border:1px solid var(--line); border-radius:10px; background:var(--panel)}
@@ -6181,7 +2407,6 @@ body:not(.inreader):not(.onhome) .voices{display:none}
   display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
 
 /* ---------- v3: bottom player, corner gear, spend readout ---------- */
-#offlineReaderView{position:relative}
 .off-gear{position:absolute; top:10px; right:12px; z-index:6; width:42px;
   height:42px; border-radius:50%; border:1px solid var(--line);
   background:var(--panel); color:var(--text); font-size:19px; line-height:1}
@@ -6298,7 +2523,6 @@ body.hassession .tab.player{display:block}
 .engtab.on{color:var(--text); border-color:var(--tune);
   background:color-mix(in srgb, var(--tune) 12%, var(--panel))}
 .engtab.on small{color:var(--dim)}
-.group.g-sp{--gc:#7dd3fc}
 /* One row per voice: a radio, a name, a detail line, and a play button that
    speaks the voice's own name. Nothing to page through, nothing to hunt. */
 .radios{display:flex; flex-direction:column; margin:2px 0 14px}
@@ -6560,18 +2784,31 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
   height:auto; overflow-y:auto; -webkit-overflow-scrolling:touch;
   padding:calc(20px + env(safe-area-inset-top)) 17px
           calc(28px + env(safe-area-inset-bottom))}
+.voicebar{display:flex; gap:10px; align-items:center; justify-content:center; padding:4px 0 2px; flex-wrap:wrap}
+.voicebar .eng{background:none; border:0; padding:4px 6px; color:var(--page-text); font:600 12px system-ui,sans-serif; cursor:pointer}
+.eng.chosen,.chip.eng.chosen{color:#33D17A !important; border-color:#33D17A} .eng.off{opacity:.35}
+#liveVoice{background:none; color:var(--page-text); border:0; border-bottom:1px solid var(--line); font:500 13px system-ui,sans-serif; padding:4px 2px}
+body:not([data-voice="live"]) #liveVoice, body[data-voice="live"] #footVoiceWrap{display:none}
+#rstatus a{color:#33D17A; cursor:pointer; text-decoration:underline} #speedWrap{position:relative}
+.yt-num b,#speedBtn b{white-space:nowrap}
+.fl-wrap{position:relative; display:inline-flex}
+.fl-btn{display:inline-flex; align-items:center; gap:6px; max-width:300px; background:none; border:0; border-bottom:1px solid var(--line); padding:4px 2px; color:var(--page-text); font:500 13px system-ui,sans-serif; cursor:pointer}
+.fl-btn .fl-name{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.fl-list{position:absolute; top:calc(100% + 6px); left:0; min-width:120px; max-height:50vh; overflow:auto; background:#1e1a16; border:1px solid #444; border-radius:6px; padding:4px 0; z-index:60; display:none; text-align:left}
+.fl-list.show{display:block} .fl-list.up{top:auto; bottom:calc(100% + 6px)}
+.fl-list div{display:flex; gap:8px; padding:5px 12px 5px 8px; font:12.5px system-ui,sans-serif; color:#eee; white-space:nowrap; cursor:pointer}
+.fl-list div b{flex:none; width:12px; font-weight:400; color:#33D17A; font-size:12px} .fl-list div:hover{background:#ffffff12}
 </style>
+<style id="litCss"></style>
 </head>
 <body data-theme="night">
 <header>
   <button class="gear-corner" id="gearCorner" title="Settings">&#9881;</button>
-  <div class="voices" id="voices"></div>
   <div class="topbar">
     <nav class="tabs" id="tabs">
       <button class="tab on" data-tab="home">Read</button>
       <button class="tab" id="pasteTab">Paste</button>
       <button class="tab player" id="playerJump" title="Jump to the player">Player</button>
-      <button class="tab" data-tab="offline">Offline</button>
       <button class="tab" data-tab="help">Help</button>
     </nav>
   </div>
@@ -6583,8 +2820,7 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
     <h2>Paste a text to read</h2>
     <textarea id="pasteBox" placeholder="Tap here to paste and start reading. Or type. Links and Markdown are stripped automatically, so only the words are read."></textarea>
     <div class="home-actions">
-      <button class="btn primary" id="readBtn">Read it</button>
-      <button class="btn" id="saveOfflineBtn">Save offline</button>
+      <button class="btn primary" id="pasteRead">Read it</button>
       <button class="btn ghost" id="clearBtn">Clear</button>
       <span class="hint" id="pasteHint"></span>
     </div>
@@ -6619,75 +2855,24 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
           title="How much is left. Press to clear and start again.">0 / 0</button>
       </div>
       <div class="yt-bar">
-        <!-- The three modes are gone. Reading is the only mode, so a row of
-             buttons that says so was three ways to leave it by accident. In
-             their place, the one thing the bar was missing: the whole text as
-             a single file. -->
-        <button class="yt-dl" id="dlBtn" title="Save the whole text as one mp3">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
-               stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/>
-            <path d="M4.5 19.5h15"/>
-          </svg>
-        </button>
+        <button class="yt-skip back" id="prevBtn" title="Previous sentence"><svg viewBox="0 0 24 24" fill="currentColor"><g transform="matrix(-1 0 0 1 24 0)"><path d="M5 6A1.2 1.2 0 0 1 6.85 4.99L14.7 10.99A1.25 1.25 0 0 1 14.7 13.01L6.85 19.01A1.2 1.2 0 0 1 5 18Z"/><rect x="16.1" y="5" width="2.9" height="14" rx="1.45"/></g></svg></button>
         <button class="yt-play" id="playBtn" title="Play / Pause"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.5v13a1 1 0 0 0 1.53.85l10.2-6.5a1 1 0 0 0 0-1.7L8.53 4.65A1 1 0 0 0 7 5.5z"/></svg></button>
-        <div class="ytstep">
-          <button class="yt-mini" data-step="speed" data-d="-1" title="Slower">&#8722;</button>
-          <button class="yt-num" data-reset="speed" title="Tap to reset to 1.00"><b id="spdNum">1.00</b><i>speed</i></button>
-          <button class="yt-mini" data-step="speed" data-d="1" title="Faster">+</button>
+        <div class="ytstep" id="speedWrap">
+          <button class="yt-mini" id="slower" title="Slower">&#8722;</button>
+          <button class="yt-num" id="speedBtn" title="Reading speed: the whole scale"><b id="speedNow">1.0×</b><i>speed</i></button>
+          <button class="yt-mini" id="faster" title="Faster">+</button>
         </div>
         <button class="yt-skip" id="nextBtn" title="Next sentence">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 6A1.2 1.2 0 0 1 6.85 4.99L14.7 10.99A1.25 1.25 0 0 1 14.7 13.01L6.85 19.01A1.2 1.2 0 0 1 5 18Z"/><rect x="16.1" y="5" width="2.9" height="14" rx="1.45"/></svg>
         </button>
       </div>
+      <div class="voicebar" id="voiceBar">
+        <button class="eng" data-engine="live">LIVE</button><button class="eng" data-engine="local">LOCAL</button><button class="eng" data-engine="edge">EDGE</button>
+        <select id="liveVoice" title="The Speechify voice"></select>
+        <span id="footVoiceWrap"><select id="footVoice" title="The voice"></select></span>
+      </div>
+      <div class="status" id="rstatus"></div>
       <div class="status" id="status"></div>
-    </div>
-  </section>
-
-  <!-- OFFLINE LIST -->
-  <section class="view hidden" id="offlineView">
-    <h2>Offline reader</h2>
-    <p class="sub">Reads a text you already exported, one sentence at a time,
-      straight from your MA Reader Audio folder. Each sentence lights up and then
-      its own small clip plays, so there is nothing to stream and no internet
-      needed. Voice cannot be changed here because the clips are already made.</p>
-    <input class="searchbox" id="offSearch" placeholder="Search exported texts">
-    <div class="listbar" id="offBar">
-      <button class="minibtn" id="offSelToggle">Select</button>
-      <button class="minibtn hidden" id="offSelAll">Select all</button>
-      <button class="minibtn danger hidden" id="offDelSel">Delete (0)</button>
-      <button class="minibtn danger" id="offDelAll">Delete all</button>
-      <span class="selcount hidden" id="offSelCount"></span>
-    </div>
-    <div id="offList"></div>
-  </section>
-
-  <!-- OFFLINE PLAYER -->
-  <section class="view hidden" id="offlineReaderView">
-    <div class="reader-scroll" id="offReaderScroll">
-      <p class="reader-title" id="offTitle"></p>
-      <div class="doc" id="offDoc"></div>
-    </div>
-    <div class="controls off-controls">
-      <div class="progress">
-        <button class="fsbtn" id="offFsBtn" title="Full screen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg></button>
-        <input type="range" id="offSeek" class="seek" min="0" max="1000" value="0">
-        <button class="counter" id="offCounter"
-          title="How much is left. Press to clear and start again.">0 / 0</button>
-      </div>
-      <div class="yt-bar">
-
-        <button class="yt-play" id="offPlay" title="Play / Pause"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.5v13a1 1 0 0 0 1.53.85l10.2-6.5a1 1 0 0 0 0-1.7L8.53 4.65A1 1 0 0 0 7 5.5z"/></svg></button>
-        <div class="ytstep">
-          <button class="yt-mini" data-step="speed" data-d="-1" title="Slower">&#8722;</button>
-          <button class="yt-num" data-reset="speed" title="Tap to reset to 1.00"><b id="spdNum2">1.00</b><i>speed</i></button>
-          <button class="yt-mini" data-step="speed" data-d="1" title="Faster">+</button>
-        </div>
-        <button class="yt-skip" id="offNextBtn" title="Next sentence">
-          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 6A1.2 1.2 0 0 1 6.85 4.99L14.7 10.99A1.25 1.25 0 0 1 14.7 13.01L6.85 19.01A1.2 1.2 0 0 1 5 18Z"/><rect x="16.1" y="5" width="2.9" height="14" rx="1.45"/></svg>
-        </button>
-      </div>
-      <div class="status" id="offStatus"></div>
     </div>
   </section>
 
@@ -6695,42 +2880,18 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
   <section class="view hidden" id="helpView">
     <div class="help">
       <h2>How MA Reader works</h2>
-      <p class="sub">MA Reader <span id="appVer">v3.51 &middot; Edge / Speechify</span></p>
+      <p class="sub">MA Reader <span id="appVer">v3.52 &middot; Ebook Reader engine</span></p>
       <p class="lead">MA Reader turns any text into speech and lights up each
-        word as it is spoken. There are two ways to read.</p>
+        word as it is spoken. </p>
 
-      <h3>Read (online)</h3>
+      <h3>Read</h3>
       <p>Paste text and press Read it. The app speaks it sentence by sentence
         with the voice you pick and highlights the word being read. Everything
         you read is saved to your Archive so you can open it again.</p>
 
-      <h3>How the highlight stays on the word</h3>
-      <p>The timing does not trust the voice engine's reported clock, which is
-        what used to make the red word drift off the speech. Instead, after a
-        sentence is spoken the app decodes that very clip, measures where
-        speech truly begins and ends and where it rises after every pause, and
-        pins each word to the real waveform, the same idea caption tools like
-        DaVinci Resolve use. During playback a smoothed clock follows the clip
-        so the highlight moves with the voice, not in jumps. Clips made by
-        older versions are repaired automatically the first time they play.</p>
-
-      <h3>Offline reader</h3>
-      <p>Open a text, choose a voice, then press Export. The app speaks each
-        sentence into its own small <code>.mp3</code> clip inside a folder named
-        after the text, and writes a plain <code>.txt</code> and a
-        <code>.json</code> manifest beside it. The Offline tab reads that
-        manifest and plays the clips one sentence at a time: it lights up the
-        whole sentence, then plays that sentence's clip, then moves to the next.
-        There is no long stitched file, so the highlight always stays on the
-        sentence being read and never jumps ahead. Voices cannot be changed
-        there because the clips are already made.</p>
-
-      <h3>Where files live</h3>
-      <p>Everything offline uses one folder, created automatically the first time
-        you export: <code>MA Reader Audio</code> inside your Downloads. On
-        Android that is <code>Downloads/MA Reader Audio</code>; on a Mac it is
-        <code>~/Downloads/MA Reader Audio</code>. On Android, run
-        <code>termux-setup-storage</code> once so the app can reach Downloads.</p>
+      <h3>The voice</h3>
+      <p>Reading aloud is the speech engine of Ebook Reader (Mantra). LIVE is Speechify, LOCAL a cloned voice of this
+        Mac, EDGE the free Microsoft voices. The buttons under the player choose; Settings has the rest.</p>
 
       <h3>Fastest way to read something</h3>
       <p>Copy any text, come back to this page and tap <b>Paste</b>. The
@@ -6740,28 +2901,8 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
         that moved was scrolling, so scrolling never skips anything.</p>
 
       <h3>The player</h3>
-      <p>Either side of the play button is a small control with a minus, a
-        number and a plus. The left one is the speaking speed, the right one is
-        the gap between <b>words</b>. Both move in twentieths, so one press is a
-        small nudge rather than a jump; hold a button down and it repeats,
-        quickening after a second. Tapping the number itself puts that control
-        back where it started, 1.00 for speed and 0.00 for the word gap, so coming
-        home from a long hold costs one tap.</p>
-      <p>Past the speed, at the right-hand end of the bar, is <b>next
-        sentence</b>. It steps one sentence on and carries on reading if it
-        was reading, or simply moves the highlight if it was not. The full
-        stop, the right arrow key and a tap on the text all do the same
-        thing.</p>
-      <p>The word gap is the quiet the voice already leaves inside a sentence,
-        between one word and the next. Nothing is re-recorded and no word is
-        ever cut: below zero the player runs quickly through that quiet, above
-        zero it stops inside it and waits. It is the one you reach for while you
-        are actually listening, which is why it sits on the player.</p>
-      <p>The gap between <b>sentences</b> is a different silence and lives in
-        Settings, under Playback, because it is set once and left. It goes below
-        zero, down to minus one second, and a negative gap there is an overlap:
-        the next sentence starts that much before this one has finished, so
-        there is no seam at all between them.</p>
+      <p>Play in the middle, the sentence before and the next one beside it, and the speed: minus, plus, or press the
+        number for the whole scale, 0.8 to 4 times. Space plays and pauses, the arrows step a sentence.</p>
 
       <h3>Tapping and scrolling</h3>
       <p>Scroll the text with a finger, the way you would any page. A tap on it
@@ -6800,34 +2941,13 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
 <div class="backdrop" id="backdrop"></div>
 <div class="sheet" id="sheet">
   <div class="sheet-head">
-    <!-- The two things changed most often, so they sit above everything and
-         are reachable without scrolling: WHICH ENGINE speaks, and WHICH
-         LANGUAGE is being read. Both name the state they are in and flip on
-         a press. -->
-    <div class="headtogs">
-      <button class="htog" id="engBtn"><b>EDGE</b></button>
-      <button class="htog" id="langBtn"><b>ENG</b></button>
-    </div>
     <button class="sheet-x" id="sheetX" title="Close">&#10005;</button>
     <span class="sheet-ver" id="appVerTop"></span>
   </div>
 
-  <!-- Two engines, two buttons, and the cards below follow whichever is
-       chosen. Everything to do with voices is engine-shaped, so it hides;
-       speed, the pauses, the text and the colours belong to both and stay. -->
   <div class="chips toprow" id="bothWrap" style="margin:0 0 14px">
     <button class="chip" id="fullPasteTog">Go full screen</button>
     <button class="chip" id="hideTabsTog">Hide the tabs</button>
-    <div class="ytstep setstep">
-      <button class="yt-mini" data-step="gap" data-d="-1" title="Shorter pause between sentences">&#8722;</button>
-      <button class="yt-num" data-reset="gap" title="Tap to reset to 0.00"><b id="gapNum">0.00</b><i>sentences</i></button>
-      <button class="yt-mini" data-step="gap" data-d="1" title="Longer pause between sentences">+</button>
-    </div>
-    <div class="ytstep setstep">
-      <button class="yt-mini" data-step="lag" data-d="-1" title="Jump sooner">&#8722;</button>
-      <button class="yt-num" data-reset="lag" title="Tap to reset to 0.00"><b id="lagNum">0.00</b><i>scroll delay</i></button>
-      <button class="yt-mini" data-step="lag" data-d="1" title="Wait longer before jumping">+</button>
-    </div>
     <!-- The three floating buttons, each switched on its own. They were in
          the sheet head, where they sat on top of the version and the close
          button; a row that already holds switches is where a switch belongs. -->
@@ -6835,73 +2955,28 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
     <button class="chip" id="flF">Floating full screen</button>
     <button class="chip" id="flS">Floating play/pause</button>
   </div>
-  <!-- Three panes, not two engines. A person looking for the font should
-       not have to guess whether it lives under Edge or under Speechify. -->
-  <div class="engtabs" id="engTabs">
-    <button class="engtab" data-pane="edge"><b>Edge</b></button>
-    <button class="engtab" data-pane="speechify"><b>Speechify</b></button>
-    <button class="engtab" data-pane="app"><b>Settings</b></button>
+  <div class="group g-voice">
+    <h3>Voice</h3>
+    <div class="chips"><button class="chip eng" data-engine="live">LIVE · Speechify</button><button class="chip eng" data-engine="local">LOCAL · this Mac</button><button class="chip eng" data-engine="edge">EDGE · Microsoft, free</button></div>
+    <div class="wsub">Edge voice</div>
+    <div class="chips"><select id="edgeSel"></select><button class="chip" id="edgeSample">Sample</button></div>
+    <div class="langhint" id="edgeVer"></div>
+    <div class="wsub">Local voice</div>
+    <div class="chips"><select id="voiceSel"></select><button class="chip eng" data-model="pocket">FAST</button><button class="chip eng" data-model="qwen06">QUALITY</button></div>
+    <div class="wsub">Speechify key file</div>
+    <div class="chips"><span class="langhint" id="keyFile"></span><button class="chip" id="chooseKey">Choose key file</button></div>
+    <div class="langhint" id="keyLine"></div>
+    <div class="wsub">Sentences already read, never made twice</div>
+    <div class="langhint" id="cachePath"></div>
+    <div class="chips"><span class="langhint" id="cacheSize"></span><button class="chip" id="showCache">Show</button><button class="chip" id="clearCache">Clear</button></div>
   </div>
-
-
-  <!-- Voices come first in both tabs. It is the thing reached for most and
-       the only part of Settings that differs between the two engines, so it
-       sits directly under the buttons that choose them. -->
-  <div class="group g-voice" data-eng="edge">
-    <h3>Edge voices</h3>
-    <div class="chips">
-      <button class="chip" id="voiceBarTog">Voice buttons on top</button>
-    </div>
-
-    <div class="wsub">The voice</div>
-    <div class="spgrid" id="edgeVoiceGrid"></div>
-    <div class="setlegend">
-      <span><i style="border-color:var(--femme)"></i>female</span>
-      <span><i style="border-color:var(--homme)"></i>male</span>
-    </div>
-    <div class="wsub">Languages</div>
-
-    <div class="lang-tools">
-      <button id="langAll">Select all</button>
-      <button id="langNone">Clear</button>
-    </div>
-    <div class="langlist" id="langList"></div>
-  </div>
-
-  <div class="group g-sp" data-eng="speechify">
-    <h3>Speechify voices</h3>
-
-    <!-- Two short lists of radio rows rather than a paged catalogue. Ported
-         from TTT_MINI: a radio says plainly which one is chosen, where a grid
-         of chips has to be read twice. -->
-    <!-- English first: it is the language read most, and the order of a list
-         is a claim about what matters. -->
-    <div class="wsub">English</div>
-    <div class="radios" id="engList"></div>
-
-    <div class="wsub">Croatian</div>
-    <div class="langhint">Speechify has no Croatian voice &mdash; none exists on
-      any model. These read Croatian with a foreign accent, best first.</div>
-    <div class="radios" id="croList"></div>
-
-    <div class="wsub">Keys</div>
-    <div class="keybox">
-      <div class="keyhead">Key ring
-        <span class="keystate" id="spKeyState">not set</span></div>
-      <button class="keybtn ghost" id="spRefresh">Test again</button>
-      <button class="keybtn ghost" id="spForget">Forget</button>
-      <div class="keyerr" id="spKeyErr"></div>
-    </div>
-    <div class="spstate" id="spState"></div>
-    <div id="spList"></div>
-    <div id="spDead"></div>
-    <div class="langhint">One key per line, a name above each. Tried in order, first good one used.</div>
-  </div>
+  <!-- the engine's own buttons this page draws in its own way -->
+  <div id="settings" hidden><button id="settingsLink"></button><button id="closeSettings"></button><button id="readBtn"></button><button id="prevSent"></button><button id="nextSent"></button></div>
 
   <!-- Then the rest, ordered by how often a thing is touched, not how
        important it sounds. Each card is tinted so the block you want is
        findable by colour. -->
-  <div class="group g-text" data-eng="app">
+  <div class="group g-text">
     <h3>Text</h3>
     <div class="wsub">Letter size</div>
     <div class="rowctl">
@@ -6926,33 +3001,8 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
     </div>
   </div>
 
-  <div class="group g-keys" data-eng="app">
-    <div class="gtitle">Keys</div>
-    <div class="chips" style="margin:6px 0">
-      <button class="chip" id="keyPick">Choose .txt key file</button>
-      <button class="chip" id="keyRefresh">Refresh</button>
-    </div>
-    <div class="langhint">One file, any mess. Each key is filed by its own
-      shape; you are never asked which is which.</div>
-    <div class="keylist" id="keyList"></div>
-    <input type="file" id="keyImport" accept=".txt,text/plain" style="display:none">
-  </div>
-
-  <div class="group g-play" data-eng="app">
+  <div class="group g-play">
     <h3>Playback</h3>
-    <div class="rowctl">
-      <span class="lab">Speed</span>
-      <button data-step="speed" data-d="-1">&#8722;</button>
-      <span class="val" id="speedVal">1.00&times;</span>
-      <button data-step="speed" data-d="1">+</button>
-    </div>
-    <div class="rowctl">
-      <span class="lab">Pause between sentences</span>
-      <button data-step="gap" data-d="-1">&#8722;</button>
-      <span class="val" id="gapVal">0.00</span>
-      <button data-step="gap" data-d="1">+</button>
-    </div>
-    <div class="langhint">Also on the player. Word pause is a real pause, sentence pause can overlap.</div>
     <div class="synctop" style="margin-top:10px">
       <span>Volume</span><span class="val" id="volVal">100%</span>
     </div>
@@ -6969,7 +3019,7 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
 
   </div>
 
-  <div class="group g-colour" data-eng="app">
+  <div class="group g-colour">
     <h3>Colour</h3>
     <div class="wsub">Page theme</div>
     <div class="chips" id="themeChips">
@@ -7016,37 +3066,14 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
         <span class="docprev">A plain reading line, then <span class="sentprev">the <span class="wprevword" id="wPrevWord">word</span> being read</span>, then more.</span>
       </div>
     </div>
-    <div class="synctop">
-      <span>Timing nudge <em id="syncVoice"></em></span>
-      <span class="val" id="syncVal">0.00s</span>
-    </div>
-    <input type="range" id="syncRange" min="-300" max="300" step="5" value="0">
-    <div class="syncends"><span>later</span><span>earlier</span></div>
   </div>
 
-  <div class="group g-groq" data-eng="app">
-    <div class="gtitle">Automatic language</div>
-    <div class="langhint">Groq is asked whether the text is English. Anything
-      that is not English is Croatian. Only used when the button says AUTO.</div>
-    <div class="chips" style="margin:6px 0">
-      <button class="chip" id="groqTest">Test</button>
-    </div>
-    <div class="setlegend" id="groqInfo">no key</div>
-  </div>
-
-  <div class="group g-adv" data-eng="app">
+  <div class="group g-adv">
     <h3>Advanced</h3>
     <div class="chips">
       <button class="chip" id="chromeTog">Open in Chrome</button>
     </div>
     <div class="langhint">Ask for Chrome by name instead of the phone default.</div>
-    <div class="wsub">Word timing</div>
-    <div class="timing-help">Timing is measured from the audio itself: after a
-      sentence is spoken, the app listens to the finished clip, finds where
-      speech really starts, ends, and rises after each pause, and pins every
-      word to that waveform. It is automatic, free, and works offline. If the
-      red word still feels early or late on a particular voice, nudge it with
-      the Sync slider in the player settings.</div>
   </div>
 </div>
 
@@ -7103,85 +3130,8 @@ const FONTS = {
   serif:'Georgia,"Times New Roman",serif',
   mono :'ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace',
 };
-/* Base perceptual lead: light the word a hair before the voice reaches it, to
-   cancel the audio-output latency the browser adds. In v22 raising this looked
-   like it helped and then overshot, because the server was handing back word
-   starts that were about 50 ms late and late by a DIFFERENT amount per word; a
-   single constant can flatten an average but not a spread. The v23 engine
-   removes that bias at the source (measured residual about -7 ms), so 20 ms is
-   now doing only the job it was written for and should stay where it is. Per
-   voice trimming belongs in the Sync slider, which steps in 5 ms. */
-const WORD_LEAD = 0.02;
-function curOffsetSec(){ return (ST.wordoffsets[ST.vkey]||0)/1000; }
-
-/* ---- drift-corrected media clock (the heart of smooth highlighting) ----
-   Mobile <audio> only updates currentTime a few times a second, which makes a
-   naive highlight jump in chunks and fall up to a few words behind. Instead we
-   run our own predicted clock: between native updates it advances by real wall
-   time multiplied by the playback rate, and when a fresh currentTime arrives we
-   ease toward it (or snap on a seek). This yields glassy, karaoke-smooth motion
-   that stays locked to the audio. */
-const CLK = { pred: 0, lastWall: 0, lastObs: -1, ready: false, lastWord: -2 };
-function clockReset(t){
-  CLK.pred = t || 0; CLK.lastWall = (performance.now ? performance.now() : Date.now());
-  CLK.lastObs = -1; CLK.ready = true; CLK.lastWord = -2;
-}
-function clockSample(observed, rate, playing){
-  const now = (performance.now ? performance.now() : Date.now());
-  if(!CLK.ready){ clockReset(observed); return CLK.pred; }
-  const dt = (now - CLK.lastWall) / 1000; CLK.lastWall = now;
-  if(playing) CLK.pred += dt * (rate || 1);          // free-run between updates
-  if(observed !== CLK.lastObs){                        // a real currentTime tick
-    CLK.lastObs = observed;
-    const err = observed - CLK.pred;
-    if(Math.abs(err) > 0.35) CLK.pred = observed;      // seek / big drift: snap
-    else CLK.pred += err * 0.5;                        // otherwise ease halfway
-  }
-  if(CLK.pred < 0) CLK.pred = 0;
-  return CLK.pred;
-}
-function applySync(){
-  const ms = ST.wordoffsets[ST.vkey]||0;
-  const r = document.querySelector("#syncRange"); if(r) r.value = ms;
-  const v = document.querySelector("#syncVal");
-  if(v) v.textContent = (ms>0?"+":"") + ms + " ms";
-  const lbl = document.querySelector("#syncVoice");
-  if(lbl){ const vc = anyVoice(ST.voice);
-           lbl.textContent = vc ? "for "+vc.name : ""; }
-}
 const LH = {1:1.35, 2:1.5, 3:1.72, 4:1.95, 5:2.2};
 const SIZE_MIN = 1, SIZE_MAX = 14;
-/* Speed and the WORD gap are the two knobs that live on the transport bar, so
-   they step finely: a press is a nudge, not a jump. Hold a button to repeat.
-   The gap between SENTENCES moved into Settings in v26; it still runs into the
-   minus, where the next sentence starts BEFORE the current one has finished
-   and the two overlap by that much. */
-const SPEED_MIN = 0.5, SPEED_MAX = 3.0, SPEED_STEP = 0.05;
-const GAP_MIN = -1.0, GAP_MAX = 3.0, GAP_STEP = 0.05;
-const LAG_MIN = 0.00, LAG_MAX = 3.00, LAG_STEP = 0.05;
-/* The pause between WORDS is a different animal from the pause between
-   sentences. Sentences are separate clips, so the space between them is ours
-   to make. The words inside one clip are not: the voice has already spoken
-   them into a single piece of audio with its own small silences baked in.
-
-   v3 stops trying to be clever about it. The old version changed playbackRate
-   to race through those silences, and every rate change was audible - clicks,
-   chirps, a chipmunk on the consonants, and on some Android webviews the audio
-   simply muted below about a quarter speed. Rate is never touched now. The
-   server has already measured exactly where each between-word silence sits, so
-   the player does the one honest thing: it PAUSES the clip inside a silence,
-   waits the time you asked for, and plays it again. A pause in silence is
-   inaudible by definition. Nothing is re-recorded, nothing is resampled, no
-   word is clipped, no consonant is cut in half.
-
-   That is also why it only runs upward from zero. Making a silence longer is
-   free; making it shorter would mean cutting audio, and there is no way to
-   have less silence than the voice actually recorded. */
-/* The pause between WORDS is gone, in the interface and in the engine.
-   It worked, but it was not used: a pause long enough to notice made a page
-   take half an hour, and anything shorter was indistinguishable from nothing.
-   The silence map it rode on is still measured, because the word highlight
-   and the reading time estimate both use it for other purposes. */
 const THEMES = ["day","sepia","night"];
 
 /* ---------- app state ---------- */
@@ -7190,51 +3140,21 @@ const ST = {
      cleaned text the voice is given. Not a setting and never persisted: it
      belongs to whichever text is open. */
   source: "",
-  voices: [], voice: 1, vkey: "ukF",
-  langs: [], enabledLangs: ["en","hr"],
-  /* v3: two engines. Edge is the free Microsoft one this app started on;
-     Speechify is keyed, English only, and brings its own word timings. */
-  engine: "edge", spAccent: "uk", spVkey: "", spVoices: [], spInfo: {},
-  spSet: 0, spPerSet: 4, bothEngines: false,
   floatPaste: true, fpX: 0.82, fpY: 0.72,
   floatFull: true, ffX: 0.82, ffY: 0.58,
   floatSwap: true, swapIsPlay: false, fsX: 0.82, fsY: 0.44,
   adbMode: true, browser: "chrome",
-  /* null means never chosen, so the first four can be offered. An empty
-     ARRAY means chosen to be none, and must be left alone. Treating those
-     two as the same value is what made unticked voices come back on every
-     restart: the seed could not tell a decision from a blank. */
-  /* Baba's own starting point, so a fresh install is not a chore. */
-  lang: "eng", langAuto: "eng", croVoice: "lesya", engVoice: "beatrice_32",
-  voiceBar: true, spPicked: null, fullOnPaste: false, hideTabs: true,
-  pane: "app",
+  fullOnPaste: false, hideTabs: true,
   mode: "read",
   tid: "", title: "", sentences: [],
   idx: 0, playing: false,
-  speed: 1.0, volume: 100, gap: 0.0, lag: 0.0, wgap: 0.0, loop: false,
+  volume: 100, loop: false,
   size: 4, autoplay: false, focus: false,
   theme: "night", font: "serif", lineheight: 3, wordhl: true,
   rgbSent: [255,217,59], rgbWord: [226,59,78], rgbFont: [255,255,255],
   rgbText: null,
-  wordoffsets: {}, aimeta:false, resume:true,
+  resume:true,
 };
-
-/* Three elements, not two. One speaks, one holds the next sentence already
-   decoded and waiting, and the third is spare so a negative gap can overlap
-   two clips while a fourth is still being armed. */
-const players = [new Audio(), new Audio(), new Audio()];
-players.forEach(p => { p.preload = "auto"; });
-let cur = 0, rafId = null, gapTimer = null;
-let handedOff = false;              // has this clip already launched its successor
-let playSeq = 0;                    // rises on every start, so stale ended events die
-let armed = { slot:-1, idx:-1 };    // which element is holding which sentence
-let armWanted = -1;
-const boundsCache = new Map();
-const wordCache = new Map();
-/* idx -> [[from,to],...] the quiet stretches between the words of that clip,
-   measured on the server from the decoded waveform and shipped beside the
-   word times. Empty for a clip the server could not measure. */
-const silCache = new Map();
 
 /* ---------- helpers ---------- */
 function toast(msg){
@@ -7245,160 +3165,33 @@ function toast(msg){
    When an engine fails the server reads the sentence with the next one and
    marks its timing file with fb (who spoke) and fbFrom (who should have).
    Say so when that starts, and again when the real voice is back. */
-const ENGINE_NAME = {edge:"Edge", google:"Google", speechify:"Speechify"};
-function fbNote(d){
-  const now = (d && d.fb) ? d.fb + "<" + d.fbFrom : "";
-  if(now === (fbNote._last || "")) return;
-  if(now) toast(`${ENGINE_NAME[d.fbFrom]||d.fbFrom} is not answering \u2014 reading with ${ENGINE_NAME[d.fb]||d.fb}`);
-  else if(fbNote._last) toast("The chosen voice is back");
-  fbNote._last = now;
-}
-/* THE URL MUST NAME THE VOICE THAT WILL SPEAK.
-   A Speechify vkey says only "Speechify"; which voice and which model
-   actually speak is decided from the language switch and the two seats. So
-   two different voices produced the SAME url, and the browser, quite
-   correctly, replayed the clip it already had. The server had been fixed to
-   store them apart and it changed nothing, because the browser never asked.
-   The seat now rides along, and a different voice is a different url. */
-function seatTag(){
-  if(!String(ST.vkey || "").indexOf) return "";
-  if(String(ST.vkey).indexOf("sp_") !== 0) return "";   /* Edge names itself */
-  const l = (ST.lang === "auto") ? (ST.langAuto || "eng") : ST.lang;
-  const seat = (l === "hr") ? (ST.croVoice || "lesya")
-                            : (ST.engVoice || "beatrice_32");
-  return "?v=" + encodeURIComponent(seat + "-" + (l === "hr" ? "m" : "e"));
-}
-function audioUrl(i){ return `/api/audio/${ST.tid}/${ST.vkey}/${i}.mp3` + seatTag(); }
-function boundsUrl(i){ return `/api/bounds/${ST.tid}/${ST.vkey}/${i}` + seatTag(); }
-function clampIdx(i){ return Math.max(0, Math.min(i, ST.sentences.length-1)); }
-function active(){ return players[cur]; }
 
-/* ---------- voices ----------
-   Two engines, one strip. Edge fills it from whichever languages are ticked
-   in Settings and scrolls if there are many; Speechify fills it with exactly
-   four, two female and two male, because that is all the room there is. */
-function enabledSet(){ return new Set(ST.enabledLangs||[]); }
-/* The reading language filters everything. A voice that cannot pronounce the
-   language on screen has no business being offered, and certainly no business
-   sitting on the top row where a pocket can press it. */
-/* AUTO is not a language, it is a promise to find out. Until Groq answers,
-   the last answer stands, and English is the opening assumption. */
-function langCode(){
-  const l = (ST.lang === "auto") ? (ST.langAuto || "eng") : ST.lang;
-  return l === "hr" ? "hr" : "en";
-}
-function autoDetect(text){
-  if(ST.lang !== "auto") return;
-  const body = text || (ST.sentences || []).slice(0, 5).join(" ");
-  if(!body.trim()) return;
-  api("/api/lang/detect", {method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({text: body})})
-    .then(r=>r.json()).then(d=>{
-      if(ST.lang !== "auto") return;          /* switched away while waiting */
-      const was = ST.langAuto;
-      ST.langAuto = (d.lang === "hr") ? "hr" : "eng";
-      if(was !== ST.langAuto){
-        renderVoices(); renderEdgeGrid();
-        try{ renderCroGrid(); }catch(e){}
-        toast((ST.langAuto === "hr" ? "Croatian" : "English") +
-              (d.by === "groq" ? "" : " (guessed here)"));
-      }
-      persist();
-    }).catch(()=>{});
-}
-function edgeVoices(){
-  const on = enabledSet(), want = langCode();
-  return ST.voices.filter(v => v.lang === want && on.has(v.lang));
-}
-/* In Croatian, Speechify's offering IS the Croatian pair: it has no Croatian
-   voice of its own, so the two auditioned foreigners are the whole set. */
-function croPseudoVoices(){
-  const l = (ST.lang === "auto") ? (ST.langAuto || "eng") : ST.lang;
-  const list = (CROV && (l === "hr" ? CROV.cro : CROV.eng)) || [];
-  return list.map(v => ({
-    id: "cro:" + v.id, vkey: "cro_" + v.id, name: v.name,
-    label: v.sub, sex: /female/i.test(v.sub) ? "F" : "M",
-    engine: "speechify", cro: v.id, forLang: l
-  }));
-}
-/* The Speechify catalogue is far longer than the four buttons at the top of
-   the reader, so those four are a WINDOW onto it. This is that window, and
-   everything else, the strip and the grid in Settings, reads from here so the
-   two can never disagree about which four are showing. */
-function spSets(){
-  const n = (ST.spVoices || []).length;
-  return Math.max(1, Math.ceil(n / (ST.spPerSet || 4)));
-}
-function spClampSet(){
-  ST.spSet = Math.max(0, Math.min(spSets() - 1, ST.spSet | 0));
-  return ST.spSet;
-}
-function spWindow(){
-  const per = ST.spPerSet || 4, s = spClampSet();
-  return (ST.spVoices || []).slice(s * per, s * per + per);
-}
-/* The Speechify voices ticked for the top row. Any number of them, because
-   the row scrolls; four was only ever the size of the window in Settings. */
-function spPickedVoices(){
-  const want = ST.spPicked || [];   /* null behaves as empty until seeded */
-  if(!want.length) return [];
-  const by = {}, seen = {};
-  (ST.spVoices || []).forEach(v => { by[v.vkey] = v; });
-  /* de-duped on the way out. Ticking cannot produce a repeat, but a state
-     file edited by hand or merged from two devices can, and the same voice
-     twice in the row is confusing rather than harmless. */
-  return want.filter(k => {
-    if(!by[k] || seen[k]) return false;
-    seen[k] = 1; return true;
-  }).map(k => by[k]);
-}
-function isPicked(vkey){ return (ST.spPicked || []).indexOf(vkey) >= 0; }
-function togglePick(vkey){
-  const a = (ST.spPicked || []).slice();   /* a decision from here on */
-  const i = a.indexOf(vkey);
-  if(i >= 0) a.splice(i, 1); else a.push(vkey);
-  ST.spPicked = a;
-}
-/* What each engine contributes to the top row. There used to be a switch per
-   engine to hide it, which was redundant: an engine with nothing ticked, or
-   no language ticked, already contributes nothing. Two ways to say the same
-   thing is one way too many, and the ticks are the honest one because they
-   say WHICH voices as well as whether. */
-function topEdge(){ return edgeVoices(); }
-function topSp(){ return croPseudoVoices(); }
-function shownVoices(){
-  return ST.engine === "speechify" ? topSp() : topEdge();
-}
-/* the whole list, for looking a voice up by id even when it is not on screen */
-function spAll(){ return ST.spVoices || []; }
-/* Is this the voice in hand? A Croatian seat answers on croVoice, since it
-   is not a catalogue voice and never becomes ST.voice. */
-function voiceIsCurrent(v){
-  if(!v) return false;
-  if(v.cro) return v.cro === ((v.forLang === "hr") ? ST.croVoice : ST.engVoice)
-                  && ST.engine === "speechify";
-  return v.id === ST.voice;
-}
-function anyVoice(id){
-  return spAll().find(x=>x.id===id) || ST.voices.find(x=>x.id===id);
-}
-function sexClass(v){ return v.sex === "F" ? "f" : (v.sex === "M" ? "m" : ""); }
-function voiceSub(v){
-  if(v.engine !== "speechify") return v.label;
-  /* four buttons across a phone leaves no room for "English (United Kingdom)
-     female", so Speechify says it the short way. */
-  const acc = (v.accent === "us") ? "US" : "UK";
-  const sex = (v.sex === "F") ? "female" : "male";
-  return acc + " " + sex + (v.tone ? " \u00b7 " + v.tone : "");
-}
-function voiceBtn(v){
-  const b = document.createElement("button");
-  b.className = "voice " + sexClass(v) + (voiceIsCurrent(v) ? " on":"");
-  b.innerHTML = `<b>${v.name}</b><small>${voiceSub(v)}</small>`;
-  b.onclick = ()=> setVoice(v.id);
-  return b;
-}
+
+
+
+
+function clampIdx(i){ return Math.max(0, Math.min(i, ST.sentences.length-1)); }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 /* ---------- hearing a voice ----------
    A name says nothing about a sound. Tapping a voice in Settings has it say
    its own name, so 963 of them can be told apart by ear rather than by
@@ -7407,294 +3200,28 @@ function voiceBtn(v){
    If the reader was speaking, it is paused for the sample and started again
    afterwards, so a preview never talks over the article and never leaves the
    reading abandoned halfway. */
-let PREVIEW = null, PREVIEW_WAS = false;
-function stopPreview(){
-  if(!PREVIEW) return;
-  try{ PREVIEW.pause(); }catch(e){}
-  PREVIEW.onended = PREVIEW.onerror = null;
-  PREVIEW = null;
-}
-function previewVoice(v){
-  if(!v || !v.vkey) return;
-  const again = PREVIEW && PREVIEW.dataset && PREVIEW.dataset.vkey === v.vkey;
-  const wasPlaying = PREVIEW ? PREVIEW_WAS : !!ST.playing;
-  stopPreview();
-  if(again) return;                 /* tapping the same one again stops it */
-  PREVIEW_WAS = wasPlaying;
-  if(wasPlaying){ try{ pause(); }catch(e){} }
-  const a = new Audio("/api/preview/" + encodeURIComponent(v.vkey));
-  a.dataset.vkey = v.vkey;
-  try{ a.volume = Math.max(0, Math.min(1, (ST.volume==null?100:ST.volume)/100)); }catch(e){}
-  PREVIEW = a;
-  const done = (msg)=>{
-    if(PREVIEW !== a) return;
-    stopPreview();
-    if(msg) toast(msg);
-    if(PREVIEW_WAS){ PREVIEW_WAS = false; try{ resume(); }catch(e){} }
-  };
-  a.onended = ()=> done("");
-  a.onerror = ()=> done("Could not play that voice.");
-  const p = a.play();
-  if(p && p.catch) p.catch(()=> done("Could not play that voice."));
-}
 
-/* The Edge voices, in Settings, so the strip on top is never the only way to
-   choose one. Same shape and the same colour coding as the Speechify grid,
-   because they are the same job. */
-function renderEdgeGrid(){
-  const wrap = $("#edgeVoiceGrid"); if(!wrap) return;
-  wrap.innerHTML = "";
-  const list = edgeVoices();
-  if(!list.length){
-    const d = document.createElement("div");
-    d.className = "spstate";
-    d.textContent = "No languages ticked, so there are no voices to choose.";
-    wrap.appendChild(d); return;
-  }
-  list.forEach(v=>{
-    const row = document.createElement("div");
-    row.className = "spcell " + sexClass(v) + (v.id === ST.voice ? " on" : "");
-    const nm = document.createElement("button");
-    nm.className = "spname";
-    nm.innerHTML = `<b>${v.name}</b><small>${v.label}</small>`;
-    nm.onclick = ()=>{ if(ST.engine !== "edge") setEngine("edge", true);
-                       setVoice(v.id); renderEdgeGrid(); previewVoice(v); };
-    row.appendChild(nm);
-    wrap.appendChild(row);
-  });
-}
-function renderVoices(){
-  const wrap = $("#voices"); wrap.innerHTML = "";
-  /* Both engines at once, when asked for and when there is something in
-     both. Speechify goes on top because its row is the one that changes as
-     you page through it; Edge underneath is the settled one. */
-  /* switched off by hand: the strip goes entirely, and the voice keeps
-     working from whatever was last chosen in Settings */
-  if(!ST.voiceBar){
-    wrap.style.display = "none";
-    document.body.classList.add("nobar");
-    renderEdgeGrid();
-    return;
-  }
-  document.body.classList.remove("nobar");
-  const sp = topSp(), ed = topEdge();
-  /* Two rows whenever both engines have something to show. The old separate
-     switch for this is gone: the two hide switches say it better. */
-  const dual = sp.length > 0 && ed.length > 0;
-  wrap.classList.toggle("dual", dual);
-  const list = dual ? sp.concat(ed) : shownVoices();
-  // nothing to show: the whole strip disappears, the reader quietly keeps
-  // using the last voice that was picked (ST.voice stays as it was)
-  if(!list.length){ wrap.style.display = "none";
-    document.body.classList.add("novoice"); return; }
-  wrap.style.display = "";
-  document.body.classList.remove("novoice");
-  if(dual){
-    [sp, ed].forEach(rowList => {
-      const row = document.createElement("div");
-      row.className = "vrow";
-      rowList.forEach(v => row.appendChild(voiceBtn(v)));
-      wrap.appendChild(row);
-    });
-  } else {
-    list.forEach(v => wrap.appendChild(voiceBtn(v)));
-  }
-  renderEdgeGrid();
-  // keep the selected chip in view when the strip scrolls
-  const onChip = wrap.querySelector(".voice.on");
-  if(onChip && onChip.scrollIntoView) try{
-    onChip.scrollIntoView({inline:"nearest", block:"nearest"});
-  }catch(e){}
-}
 
-/* ---------- languages (Settings checkbox list) ---------- */
-function renderLangList(){
-  const wrap = $("#langList"); if(!wrap) return;
-  wrap.innerHTML = "";
-  const on = enabledSet();
-  (ST.langs||[]).forEach(lg => {
-    const row = document.createElement("button");
-    const isOn = on.has(lg.key);
-    row.className = "langrow" + (isOn ? " on":"");
-    const names = (lg.voices||[]).map(v=>v.name).join(" \u00b7 ");
-    const nat = lg.native ? `<em>${lg.native}</em>` : "";
-    const uses = lg.uses
-      ? `<div class="usetxt">Can be used for: ${lg.uses}</div>` : "";
-    row.innerHTML =
-      `<span class="box">\u2713</span>` +
-      `<span class="meta"><div class="name">${lg.label}${nat}</div>` +
-      `<div class="vv">${names}</div>${uses}</span>`;
-    row.onclick = ()=> toggleLang(lg.key);
-    wrap.appendChild(row);
-  });
-}
-function toggleLang(key){
-  const on = enabledSet();
-  if(on.has(key)) on.delete(key); else on.add(key);
-  applyEnabledLangs(on);
-}
-function setAllLangs(all){
-  const on = new Set(all ? (ST.langs||[]).map(l=>l.key) : []);
-  applyEnabledLangs(on);
-}
-function applyEnabledLangs(onSet){
-  // preserve catalogue order; empty is allowed (zero languages)
-  let keys = (ST.langs||[]).map(l=>l.key).filter(k=>onSet.has(k));
-  ST.enabledLangs = keys;
-  const shown = shownVoices();
-  // if some languages are shown but the active voice's language was hidden,
-  // move to the first shown voice. If nothing is shown (zero languages), keep
-  // ST.voice exactly as it is so the reader remembers the last choice.
-  if(shown.length && !shown.some(v=>voiceIsCurrent(v))){
-    setVoice(shown[0].id);
-  }
-  renderLangList();
-  soundChanged("");
-}
-function setVoice(id, quiet){
-  /* A Croatian seat is not a catalogue voice, it is a choice of WHICH foreign
-     voice reads Croatian, so it is stored as that and nothing else moves. */
-  if(typeof id === "string" && id.indexOf("cro:") === 0){
-    const _l = (ST.lang === "auto") ? (ST.langAuto || "eng") : ST.lang;
-    if(_l === "hr") ST.croVoice = id.slice(4); else ST.engVoice = id.slice(4);
-    /* THE VOICE KEY MUST MOVE TOO. This branch used to set the seat and
-       return, leaving ST.vkey pointing at whatever Edge voice was last used,
-       so every request still went to Edge and switching engine appeared to
-       do nothing at all. sp_seat is a standing key meaning "whatever the
-       seats and the language currently say", which the server resolves on
-       every request rather than once. */
-    ST.vkey = "sp_seat";
-    ST.voice = id;
-    if(ST.engine !== "speechify"){ ST.engine = "speechify"; applyEngineCards(); }
-    renderVoices(); try{ renderCroGrid(); }catch(e){}
-    persist();
-    if(!quiet){
-      const cv = (CROV || []).find(x => x.id === ST.croVoice);
-      toast((cv ? cv.name : "That voice") + " reads Croatian");
-    }
-    return;
-  }
-  const v = anyVoice(id); if(!v) return;
-  /* With both rows on screen a voice can be picked from the engine that is
-     not currently selected. The voice wins: the engine follows it, rather
-     than the tap being quietly ignored. */
-  const want = (v.engine === "speechify") ? "speechify" : "edge";
-  if(ST.engine !== want){ ST.engine = want; applyEngineCards(); }
-  const wasPlaying = ST.playing;
-  ST.voice = id; ST.vkey = v.vkey; boundsCache.clear(); silCache.clear(); clearWarm();
-  renderVoices(); applySync(); persist();
-  if(ST.tid && wasPlaying){ startAt(ST.idx); }
-  else if(ST.wordhl && ST.tid && !ST.playing){
-    highlightWordAt(ST.idx, active().currentTime);
-  }
-  if(ST.tid) prefetch(ST.idx);
-  if(v.engine === "speechify") ST.spVkey = v.vkey;
-  try{ renderEdgeGrid(); renderSpGrid(); }catch(e){}
-  setStatus("Voice: " + v.name + " (" + voiceSub(v) + ")");
-}
+
+
+
+
+
+
+
+
+
+
 
 /* ---------- the two engines ---------- */
-/* WHICH PANE is showing is not the same question as WHICH ENGINE speaks.
-   They used to be one value, which is why everything that was not about a
-   voice had to be crammed into whichever engine happened to be selected.
-   Picking Edge or Speechify still switches the engine, because that is what
-   those two panes are for; picking Settings changes nothing about the voice. */
-function applyEngineCards(){
-  try{ renderLangBtn(); }catch(e){}
-  const pane = ST.pane || ST.engine || "edge";
-  document.querySelectorAll("#engTabs .engtab").forEach(b=>
-    b.classList.toggle("on", b.dataset.pane === pane));
-  renderLangBtn();
-  document.querySelectorAll("#sheet .group[data-eng]").forEach(g=>{
-    g.style.display = (g.dataset.eng === pane) ? "" : "none";
-  });
-}
-/* Changing the language must leave a usable voice behind. If the one in hand
-   cannot speak the new language, the first that can is taken. */
-/* ---------- a setting that changes the SOUND takes effect at once ----------
-   Settings used to be a place you visited and left. Change the language while
-   a Croatian page was being read in English and nothing happened: the clips
-   already made were cached, the sentence in hand kept playing, and the app
-   looked deaf to its own switches.
-   Now every control that changes what is HEARD calls this. It drops the
-   caches the old voice filled, and if a sentence is playing it is re-spoken
-   from its own beginning in the new voice, so the change is audible on the
-   line being read rather than the one after next. */
-function soundChanged(why){
-  boundsCache.clear(); silCache.clear();
-  try{ wordCache.clear(); }catch(e){}
-  try{ clearWarm(); }catch(e){}
-  renderVoices();
-  const wasPlaying = ST.playing;
-  const at = ST.idx;
-  try{ pause(); }catch(e){}
-  if(wasPlaying){
-    /* the same sentence again, in the new voice, from its first word */
-    setTimeout(()=>{ try{ startAt(at); }catch(e){} }, 40);
-  }
-  persistNow();
-  if(why) toast(why);
-}
 
-function setLang(l){
-  l = (l === "hr" || l === "auto") ? l : "eng";
-  if(l === ST.lang) return;
-  ST.lang = l;
-  /* Leave a usable voice behind, and prefer the engine already in hand: a
-     person on Speechify who switches language wants the Croatian seat, not to
-     be thrown across to Edge. Only when the engine has nothing to offer does
-     the other one get a turn. */
-  const mine = (ST.engine === "speechify") ? topSp() : topEdge();
-  const other = (ST.engine === "speechify") ? topEdge() : topSp();
-  if(!mine.concat(other).some(v => voiceIsCurrent(v))){
-    const first = mine[0] || other[0];
-    if(first) setVoice(first.id, true);   /* quiet: setLang says it instead */
-  }
-  renderLangBtn();
-  refreshToggles(); renderEdgeGrid(); renderLangList();
-  soundChanged("");
-  try{ renderCroGrid(); }catch(e){}
-  persist();
-  toast(l === "auto" ? "Language decided automatically"
-      : l === "hr"   ? "Reading Croatian" : "Reading English");
-  if(l === "auto") autoDetect();
-}
+
 /* THE BUTTON IS PAINTED IN EXACTLY ONE PLACE.
    It used to be painted inside applyEngineCards, which setPane calls and
    setLang does not. So the language changed, the toast fired, and the button
    went on showing the old word. One painter, called by everyone who can
    change the language, is the whole fix. */
-/* ---------- the whole text as ONE file ----------
-   The reader speaks a sentence at a time and keeps the clips apart, which is
-   right for reading and wrong for keeping. This asks the server to join them
-   into a single mp3, so a text read once can be carried away and played
-   anywhere, as many times as he likes.
 
-   Every sentence has to exist before they can be joined, so the button says
-   what it is doing rather than appearing to hang: a long text may need a
-   minute the first time, and nothing at all the second. */
-function downloadOne(){
-  const b = $("#dlBtn"); if(!b) return;
-  if(!ST.tid){ toast("Nothing to save yet."); return; }
-  if(b.classList.contains("busy")) return;
-  b.classList.add("busy");
-  toast("Making one file. The first time takes a moment.");
-  api("/api/download_one", {method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({tid: ST.tid, vkey: ST.vkey})})
-    .then(r=>r.json()).then(d=>{
-      b.classList.remove("busy");
-      if(d.error){ toast(d.error); return; }
-      toast("Saved: " + (d.name || "one mp3"));
-      /* handed to the browser as a normal download, so it lands wherever
-         downloads land on this machine and needs no file permission */
-      const a = document.createElement("a");
-      a.href = "/api/download_one/" + encodeURIComponent(d.file);
-      a.download = d.name || "reading.mp3";
-      document.body.appendChild(a); a.click(); a.remove();
-    })
-    .catch(()=>{ b.classList.remove("busy"); toast("Could not make the file."); });
-}
 /* The three floater switches live on the dashboard now. They were buried in
    Advanced, which is a poor home for something toggled several times a day. */
 function renderFloatTogs(){
@@ -7720,363 +3247,42 @@ function wireFloatTogs(){
     };
   });
 }
-function renderLangBtn(){
-  const eb = $("#engBtn");
-  if(eb){
-    const sp = ST.engine === "speechify";
-    eb.innerHTML = "<b>" + (sp ? "SPEECHIFY" : "EDGE") + "</b>";
-    eb.classList.add("sp");
-    eb.title = sp ? "Speechify is speaking. Tap for Edge."
-                  : "Edge is speaking. Tap for Speechify.";
-  }
-  const lb = $("#langBtn"); if(!lb) return;
-  lb.classList.add("sp");
-  const l = ST.lang || "eng";
-  lb.innerHTML = "<b>" + (l === "hr" ? "HR" : l === "auto" ? "AUTO" : "ENG") + "</b>";
-  lb.classList.toggle("auto", l === "auto");
-  lb.title = l === "auto" ? "Groq decides. Tap for English."
-           : l === "hr"   ? "Reading Croatian. Tap for automatic."
-                          : "Reading English. Tap for Croatian.";
-}
-/* ENG -> HR -> AUTO -> ENG. Three states on one button, because a second
-   button would be a second small target. */
-function nextLang(){
-  const l = ST.lang || "eng";
-  return l === "eng" ? "hr" : l === "hr" ? "auto" : "eng";
-}
-function setPane(p){
-  if(p !== "edge" && p !== "speechify" && p !== "app") p = "edge";
-  ST.pane = p;
-  if(p === "edge" || p === "speechify") setEngine(p, true);
-  applyEngineCards();
-  persist();
-}
-function setEngine(e, quiet){
-  if(e !== "edge" && e !== "speechify") return;
-  const changed = (e !== ST.engine);
-  ST.engine = e;
-  applyEngineCards();
-  /* An engine change must land on a voice that BELONGS to the new engine.
-     voiceIsCurrent knows about seats; comparing ids does not, so a seat was
-     never recognised as current and the first one was chosen again, through
-     the branch that forgot to move the key. */
-  /* THE KEY MUST FOLLOW THE ENGINE, even when the voice list is not loaded.
-     shownVoices() is empty until /api/cro_voices has answered, and an engine
-     change that happens first used to leave ST.vkey on an Edge voice: the
-     engine said Speechify and every request still went to Edge. The key is
-     therefore set from the ENGINE, which is known immediately, and the list
-     only refines WHICH voice within it. */
-  if(e === "speechify"){
-    ST.vkey = "sp_seat";
-  } else if(String(ST.vkey || "").indexOf("sp_") === 0){
-    /* Coming back to Edge. topEdge() is empty until the voices have loaded,
-       so a remembered Edge key is used, then any Edge voice, and only then
-       the list. Without this the return leg silently kept the Speechify key
-       and going back to Edge did nothing, which is the same bug in reverse. */
-    const back = topEdge()[0] || (ST.voices || []).find(v => v.lang === langCode())
-                 || (ST.voices || [])[0];
-    if(back){ ST.voice = back.id; ST.vkey = back.vkey; }
-    else if(ST.edgeVkey){ ST.vkey = ST.edgeVkey; }
-    else { ST.vkey = (langCode() === "hr") ? "hrF" : "ukF"; }
-  }
-  if(e === "edge" && String(ST.vkey || "").indexOf("sp_") !== 0) ST.edgeVkey = ST.vkey;
-  boundsCache.clear(); silCache.clear();
-  try{ clearWarm(); }catch(err){}
-  const list = shownVoices();
-  if(list.length && !list.some(v=>voiceIsCurrent(v))){
-    /* remember which Speechify voice was last used, so switching back and
-       forth does not keep resetting to the first of the four */
-    const want = (e === "speechify" && ST.spVkey)
-      ? list.find(v=>v.vkey === ST.spVkey) : null;
-    setVoice((want || list[0]).id);
-  } else {
-    renderVoices();
-  }
-  persist();
-  if(changed && !quiet){
-    toast(e === "speechify" ? "Speechify" : "Edge");
-  }
-}
 
-/* ---------- Speechify: accents, its four voices, and the key ring ---------- */
-function renderSpAccents(){ /* the accent row is gone: two radio lists replaced it */ }
-function renderSpGrid(){ /* the paged grid is gone: two radio lists replaced it */ }
 
-/* Paging. Two arrows and a count, then a row of numbers so any page is one
-   tap away rather than forty. With 84 American voices that is 21 pages, and
-   walking to page 19 with an arrow would be absurd. */
-function renderSpPager(){ /* its pager is gone: two radio lists replaced it */ }
-function spGoSet(i){
-  const total = spSets();
-  ST.spSet = Math.max(0, Math.min(total - 1, i));
-  /* The window moved, so the four at the top of the reader are different
-     voices now. Show them, but do not switch the voice that is speaking:
-     changing page is browsing, choosing a voice is a tap on one. */
-  renderSpGrid(); renderVoices(); persist();
-}
-function spWhen(ts){
-  if(!ts) return "";
-  const d = Math.floor(Date.now()/1000) - ts;
-  if(d < 3600) return Math.max(1,Math.floor(d/60)) + " min ago";
-  if(d < 86400) return Math.floor(d/3600) + " h ago";
-  return Math.floor(d/86400) + " d ago";
-}
-function fmtChars(n){
-  n = n|0;
-  if(n >= 1000000) return (n/1000000).toFixed(1) + "M";
-  if(n >= 1000) return Math.round(n/1000) + "k";
-  return String(n);
-}
+
+
+
+
+
+
+
+
+
+
 /* Every key, not only the dead ones, and what each has spent. Shared files
    get used unevenly and there is no other way to see whose account is
    carrying everyone. */
 /* The Croatian rows. Two hit areas, as with the voice tick boxes: the name
    chooses the voice, the round button speaks one fixed Croatian sentence so
    the two can be compared by ear without leaving Settings. */
-let CROV = null, croAudio = null;
-function stopCroPreview(){
-  if(croAudio){ try{ croAudio.pause(); }catch(e){} croAudio = null; }
-  document.querySelectorAll("#croGrid .croplay")
-    .forEach(b => b.innerHTML = "&#9654;");
-}
-function renderVoiceRadios(){
-  const draw = (boxId, list, chosen, pick, hrSample)=>{
-    const box = $(boxId); if(!box) return;
-    box.innerHTML = "";
-    (list || []).forEach(v => {
-      const row = document.createElement("button");
-      row.className = "rrow" + (v.id === chosen ? " on" : "");
-      const dot = document.createElement("span"); dot.className = "rdot";
-      const txt = document.createElement("span"); txt.className = "rtxt";
-      txt.innerHTML = "<b>" + v.name + "</b><small>" + (v.sub || "") + "</small>";
-      const play = document.createElement("button");
-      play.className = "rplay"; play.innerHTML = "&#9654;";
-      play.title = "Hear " + v.name;
-      play.onclick = (e)=>{
-        e.stopPropagation();
-        const url = "/api/preview_v/" + encodeURIComponent(v.id) +
-                    (hrSample ? "?hr=1" : "");
-        const mine = croAudio && croAudio.dataset && croAudio.dataset.u === url;
-        stopCroPreview();
-        if(mine) return;                       /* a second tap stops it */
-        try{ pause(); }catch(e2){}
-        const a = new Audio(url); a.dataset.u = url; croAudio = a;
-        play.innerHTML = "&#9632;";
-        a.onended = stopCroPreview;
-        a.onerror = ()=>{ stopCroPreview(); toast("Could not play that voice."); };
-        a.play().catch(()=>{ stopCroPreview(); toast("Could not play that voice."); });
-      };
-      row.onclick = ()=> pick(v);
-      row.appendChild(dot); row.appendChild(txt); row.appendChild(play);
-      box.appendChild(row);
-    });
-  };
-  draw("#croList", (CROV && CROV.cro) || [], ST.croVoice, v=>{
-    ST.croVoice = v.id; renderVoiceRadios();
-    soundChanged(v.name + " reads Croatian");
-  }, true);
-  draw("#engList", (CROV && CROV.eng) || [], ST.engVoice, v=>{
-    ST.engVoice = v.id; renderVoiceRadios();
-    soundChanged(v.name + " reads English");
-  }, false);
-}
-function renderCroGrid(){ renderVoiceRadios(); }
 
-function loadCroVoices(){
-  api("/api/cro_voices").then(r=>r.json()).then(d=>{
-    CROV = d;
-    if(d.croChosen && !ST.croVoice) ST.croVoice = d.croChosen;
-    if(d.engChosen && !ST.engVoice) ST.engVoice = d.engChosen;
-    renderVoiceRadios(); renderVoices();
-  }).catch(()=>{});
-}
 
-/* ONE picker for every key. The list below it is the FALLBACK ORDER: the
-   first live key does the work and, if it is refused, the next takes over. */
-function renderKeyList(){
-  api("/api/keys").then(r=>r.json()).then(d=>{
-    const box=$("#keyList"); if(!box) return;
-    box.innerHTML="";
-    const keys=d.keys||[];
-    if(!keys.length){
-      const p=document.createElement("div");
-      p.className="langhint"; p.textContent="No keys yet.";
-      box.appendChild(p); return;
-    }
-    keys.forEach(k=>{
-      const row=document.createElement("div");
-      row.className="keyrow"+(k.state==="dead"?" dead":"");
-      row.innerHTML =
-        '<span class="kp">'+k.provider+'</span>'+
-        '<span class="kn">'+k.order+'</span>'+
-        '<span class="km">'+k.mask+'</span>'+
-        '<span class="kl">'+(k.label||"")+'</span>'+
-        '<span class="ks">'+k.state+'</span>';
-      box.appendChild(row);
-    });
-  }).catch(()=>{});
-}
-function wireKeys(){
-  const pick=$("#keyPick"), file=$("#keyImport"), ref=$("#keyRefresh");
-  if(pick && file){
-    pick.onclick = ()=> file.click();
-    file.onchange = ()=>{
-      const f=file.files && file.files[0]; if(!f) return;
-      const fd=new FormData(); fd.append("file", f);
-      toast("Reading the file...");
-      api("/api/keys/import",{method:"POST", body:fd}).then(r=>r.json()).then(d=>{
-        if(d.error){ toast(d.error); return; }
-        const bits=[];
-        Object.keys(d.added||{}).forEach(p=>bits.push(d.added[p]+" "+p));
-        const other=Object.keys(d.other||{});
-        let msg = bits.length ? ("Added " + bits.join(", ")) : "Nothing new to add";
-        if(other.length) msg += " \u00b7 " + other.join(", ") + " not needed here";
-        toast(msg);
-        renderKeyList(); renderGroq(); try{ renderSpKeyList(); }catch(e){}
-      }).catch(()=>toast("Could not read that file."));
-      file.value="";
-    };
-  }
-  if(ref) ref.onclick = ()=>{ renderKeyList(); renderGroq(); };
-}
-function renderGroq(){
-  api("/api/groq/status").then(r=>r.json()).then(d=>{
-    const el=$("#groqInfo"); if(!el) return;
-    el.textContent = d.total
-      ? (d.live + " of " + d.total + " keys live" +
-         (d.model ? " \u00b7 " + d.model : "") + (d.dead ? " \u00b7 " + d.dead + " dead" : ""))
-      : "no key";
-  }).catch(()=>{});
-}
-function wireGroq(){
-  const test=$("#groqTest");
-  if(test) test.onclick = ()=>{
-    toast("Asking Groq...");
-    api("/api/groq/test", {method:"POST"}).then(r=>r.json()).then(d=>{
-      toast(d.ok ? ("Groq answered, using " + d.model) : (d.err || "Groq did not answer"));
-      renderGroq();
-    }).catch(()=>toast("Groq could not be reached."));
-  };
-}
-function renderSpKeyList(){
-  const wrap = $("#spList"); if(!wrap) return;
-  const list = (ST.spInfo && ST.spInfo.keyList) || [];
-  wrap.innerHTML = "";
-  if(!list.length) return;
-  const h = document.createElement("div");
-  h.className = "deadhead";
-  const tot = (ST.spInfo && ST.spInfo.charsTotal) || 0;
-  h.textContent = list.length + " keys" + (tot ? "  \u00b7  " + fmtChars(tot) + " characters spent" : "");
-  wrap.appendChild(h);
-  list.forEach(k=>{
-    const row = document.createElement("div");
-    row.className = "deadrow";
-    const meta = document.createElement("div");
-    meta.className = "dmeta";
-    const tag = k.using ? " \u00b7 in use" : (k.dead ? " \u00b7 dead" : "");
-    const weak = k.strong ? "" : " \u00b7 not key shaped";
-    meta.innerHTML = `<div class="dname">${k.label || "unnamed"}</div>` +
-      `<div class="dsub">${k.mask}${tag}${weak}` +
-      `${k.chars ? " \u00b7 " + fmtChars(k.chars) + " chars, " + k.calls + " calls" : ""}</div>`;
-    row.appendChild(meta);
-    if(k.using) row.style.borderColor = "var(--tune)";
-    wrap.appendChild(row);
-  });
-}
-function renderSpDead(){
-  const wrap = $("#spDead"); if(!wrap) return;
-  const list = (ST.spInfo && ST.spInfo.failed) || [];
-  wrap.innerHTML = "";
-  if(!list.length) return;
-  const h = document.createElement("div");
-  h.className = "deadhead";
-  h.textContent = list.length + (list.length===1 ? " dead key" : " dead keys");
-  wrap.appendChild(h);
-  list.forEach(k=>{
-    const row = document.createElement("div");
-    row.className = "deadrow";
-    const meta = document.createElement("div");
-    meta.className = "dmeta";
-    meta.innerHTML = `<div class="dname">${k.label || "unnamed"}</div>` +
-      `<div class="dsub">${k.mask} \u00b7 ${k.reason || "rejected"}` +
-      `${k.at ? " \u00b7 " + spWhen(k.at) : ""}${k.gone ? " \u00b7 removed" : ""}</div>`;
-    row.appendChild(meta);
-    if(!k.gone){
-      const retry = document.createElement("button");
-      retry.className = "deadbtn"; retry.textContent = "Retry";
-      retry.title = "Clear the mark and let this key be used again";
-      retry.onclick = ()=> spKeyAction("/api/speechify/revive", k.fp,
-                                       "Will try " + (k.label||k.mask) + " again");
-      row.appendChild(retry);
-      const drop = document.createElement("button");
-      drop.className = "deadbtn warn"; drop.textContent = "Remove";
-      drop.title = "Strike this key out of the file for good";
-      drop.onclick = ()=> spKeyAction("/api/speechify/drop", k.fp,
-                                      "Removed " + (k.label||k.mask));
-      row.appendChild(drop);
-    }
-    wrap.appendChild(row);
-  });
-}
-function spKeyAction(url, fp, msg){
-  api(url, {method:"POST", headers:{"Content-Type":"application/json"},
-            body: JSON.stringify({fp: fp})})
-    .then(r=>r.json()).then(d=>{ applySpInfo(d); toast(msg); })
-    .catch(()=> toast("Could not reach the server."));
-}
-function renderSpKeys(){
-  const st = $("#spKeyState"), err = $("#spKeyErr"), line = $("#spState");
-  const d = ST.spInfo || {};
-  if(st){
-    st.textContent = d.keys ? (d.keys + (d.keys === 1 ? " key" : " keys")) : "not set";
-    st.classList.toggle("ok", !!d.ready);
-  }
-  if(err) err.textContent = (!d.ready && d.error) ? d.error : "";
-  if(line){
-    line.classList.toggle("bad", !d.ready && !!d.keys);
-    if(!d.keys){
-      line.textContent = "No key file loaded yet.";
-    } else if(d.ready){
-      const nm = d.usingLabel ? (d.usingLabel + " \u00b7 " + d.using) : d.using;
-      line.innerHTML = "Speaking through <b>" + nm + "</b>, " + d.live +
-        " of " + d.keys + " still good. Nothing else is being tested; this key " +
-        "carries everything until it stops working.";
-    } else {
-      line.textContent = d.error || "No key in this file is working.";
-    }
-  }
-}
-function applySpInfo(d){
-  if(!d) return;
-  ST.spInfo = d;
-  if(d.accent) ST.spAccent = d.accent;
-  ST.spVoices = (d.voices || []);
-  if(d.perSet) ST.spPerSet = d.perSet;
-  spClampSet();
-  renderSpAccents(); renderSpGrid(); renderSpKeys();
-  renderSpKeyList(); renderSpDead();
-  if(ST.engine === "speechify") renderVoices();
-}
-function loadSpeechify(){
-  return api("/api/speechify/status").then(r=>r.json())
-    .then(applySpInfo).catch(()=>{});
-}
-function setSpAccent(acc){
-  if(acc === ST.spAccent && (ST.spVoices||[]).length) return;
-  ST.spAccent = acc; ST.spSet = 0; renderSpAccents();
-  api("/api/speechify/accent", {method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({accent: acc})})
-    .then(r=>r.json()).then(d=>{
-      applySpInfo(d);
-      /* the four seats now hold different voices, so the one that was picked
-         is gone: take the first of the new set */
-      const list = ST.spVoices || [];
-      if(ST.engine === "speechify" && list.length &&
-         !list.some(v=>v.id===ST.voice)){ setVoice(list[0].id); }
-      persist();
-    }).catch(()=> toast("Could not reach Speechify."));
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 /* ---------- Markdown, phase 1: detect, parse once, sanitise ----------
    The reader shows formatted Markdown. It is parsed ONCE into HTML and never
@@ -8382,225 +3588,14 @@ function mdPrepare(src){
           gaps: built.gaps};
 }
 
-/* Which word spans belong to sentence [a,b). Offsets, never text matching. */
-function mdSpansIn(spans, a, b){
-  const out = [];
-  for(let i = 0; i < spans.length; i++){
-    if(spans[i].s >= a && spans[i].e <= b) out.push(spans[i]);
-  }
-  return out;
-}
 
-/* ---------- phase 3: the highlight, over the formatting ----------
-   Nothing here re-renders anything. The sentence being read and the word
-   being spoken are both a CLASS on spans that already exist, which is exactly
-   what the app has always done for plain text; all that changes is that a
-   sentence is now a RANGE of spans rather than one element wrapping them. */
 
-/* Everything currently lit, so it can be put out without searching the page.
-   Holding the elements is much cheaper than a querySelectorAll across a long
-   document on every sentence change. */
-const MDLIT = {band: [], now: []};
-
-/* ---------- keeping up with the voice ----------
-   A long sentence can run past the bottom of the screen, and then the word
-   being spoken is lit somewhere nobody can see. Following the SENTENCE is not
-   enough: a sentence can be taller than the window.
-
-   So the word itself is watched. While it sits comfortably inside the reading
-   area nothing moves at all, because a page that creeps on every word is far
-   worse than one that never moves. Only when the word crosses an edge does the
-   view jump, and it jumps to put the START OF THE SENTENCE near the top: the
-   words just spoken above, the words about to come below.
-
-   Since every sentence now begins at the top, a word can only fall off the
-   bottom inside a sentence TALLER than the screen, and then the word itself
-   is what gets brought up. Working out the sentence's own box is no longer
-   needed and the function that did it has gone. */
-let lastAutoScroll = 0;
-
-/* ---------- the teleprompter rule ----------
-   EVERY sentence begins at the top of the screen. Not only when it has
-   wandered out of view: every one, every time, unconditionally.
-
-   The old rule only moved when a sentence had already crossed an edge, which
-   meant the reading line landed wherever the previous sentence happened to
-   leave it, sometimes at the top, sometimes halfway down, sometimes at the
-   very bottom with nothing after it. The eye had to search for the line each
-   time. A teleprompter does not make you search: the line you are on is
-   always in the same place, and everything below it is what is coming.
-
-   TOP_PAD is how far below the top edge the sentence sits. A little air, so
-   the first line is not jammed against the frame.
-
-   This is never throttled. It is the main movement of the app, and a sentence
-   change is a deliberate event, not the per-word chatter that the throttle
-   exists to damp. */
-const TOP_PAD = 12;
-
-/* The jump is INSTANT. A smooth scroll is a small animation, and an animation
-   is a delay by another name: the line slides for a few hundred milliseconds
-   while the voice is already speaking it, so the eye arrives after the ear.
-   It lands at once instead, and the page is simply where it should be.
-
-   If a pause before the jump is wanted it is a SETTING, in seconds, rather
-   than something baked into an easing curve. At 0.00 there is nothing at all
-   between the sentence starting and the page moving.
-
-   A pending delayed jump is cancelled the moment another sentence begins, so
-   a fast passage cannot queue a row of jumps that all land together. */
-let lagTimer = null;
-function cancelLag(){ if(lagTimer){ clearTimeout(lagTimer); lagTimer = null; } }
-
-function sentenceToTop(el, scroller){
-  cancelLag();
-  if(!el) return;
-  const go = ()=>{
-    lagTimer = null;
-    const sc = $(scroller || "#readerScroll"); if(!sc) return;
-    const r = el.getBoundingClientRect(), pr = sc.getBoundingClientRect();
-    const delta = r.top - (pr.top + TOP_PAD);
-    if(Math.abs(delta) < 2) return;      /* already there, do not jitter */
-    lastAutoScroll = Date.now();
-    sc.scrollBy({top: delta, behavior: "auto"});
-  };
-  const lag = +(ST.lag || 0);
-  if(lag > 0) lagTimer = setTimeout(go, lag * 1000);
-  else go();
-}
-
-function keepWordVisible(el, scroller){
-  if(!el || ST.mode !== "read") return;
-  const sc = $(scroller || "#readerScroll"); if(!sc) return;
-  const now = Date.now();
-  if(now - lastAutoScroll < 250) return;   /* never fight a scroll in progress */
-
-  const pr = sc.getBoundingClientRect();
-  const wr = el.getBoundingClientRect();
-  if(wr.top >= pr.top + 8 && wr.bottom <= pr.bottom - 70) return;  /* visible */
-
-  /* With every sentence starting at the top, a word can only fall off the
-     bottom inside a sentence TALLER than the screen. There is no arrangement
-     that shows all of such a sentence, so the word itself is brought up. The
-     sentence is deliberately not used as the anchor here: it starts above the
-     top edge by definition, and going back to it would undo the reading. */
-  lastAutoScroll = now;
-  sc.scrollBy({top: wr.top - (pr.top + TOP_PAD), behavior: "auto"});
-}
-
-function mdUnlight(){
-  for(let i = 0; i < MDLIT.band.length; i++)
-    MDLIT.band[i].classList.remove("lit", "litp");
-  for(let i = 0; i < MDLIT.now.length; i++)
-    MDLIT.now[i].classList.remove("now");
-  MDLIT.band = []; MDLIT.now = [];
-}
-
-/* The band across sentence i: its words AND the spaces between them, so the
-   highlight is continuous rather than striped. */
-function mdBand(i){
-  const r = (ST.spans || [])[i];
-  if(!r) return [];
-  const out = mdSpansIn(MD.spans, r[0], r[1]).map(o => o.el);
-  const g = mdSpansIn(MD.gaps || [], r[0], r[1]).map(o => o.el);
-  return out.concat(g);
-}
-
-function mdHighlight(i, paused){
-  mdUnlight();
-  const band = mdBand(i);
-  if(!band.length) return;
-  const cls = paused ? "litp" : "lit";
-  for(let k = 0; k < band.length; k++) band[k].classList.add(cls);
-  MDLIT.band = band;
-  /* Scroll to the FIRST word of the sentence. The band is not one element, so
-     there is no single box to bring into view. */
-  /* The band is not one element, so the first word of the sentence is what
-     goes to the top. Same rule, same place on the screen. */
-  sentenceToTop(band[0]);
-}
-
-/* The word timings arrive as character offsets into ST.sentences[i], which is
-   the sentence STRIPPED. The spans are numbered against the whole spoken
-   string. So a token at offset s inside sentence i sits at range[0] + lead + s
-   in the spoken string, where lead is the whitespace strip() removed from the
-   front. Getting that shift wrong moves every word by a word. */
-function mdWordSpans(i){
-  if(wordCache.has(i)) return wordCache.get(i);
-  const toks = boundsCache.get(i);
-  if(!toks || !toks.length) return [];
-  const r = (ST.spans || [])[i];
-  if(!r || typeof ST.spoken !== "string") return [];
-  const raw = ST.spoken.slice(r[0], r[1]);
-  const lead = raw.length - raw.replace(/^\s+/, "").length;
-  const out = [];
-  for(let k = 0; k < toks.length; k++){
-    const tok = toks[k];
-    const a = r[0] + lead + tok.s, b = r[0] + lead + tok.e;
-    /* A token can cover MORE THAN ONE span: "<code>x</code>." is one run of
-       non-space in the spoken string but two spans. They light together.
-
-       A token can also cover NO span at all. Speechify's speech marks are its
-       own chunks, not word runs: a real sentence here produced a token of
-       "Two\n" and then a token of "\n" on its own. The empty one is KEPT,
-       with no elements, so this array stays one for one with the server's
-       timings. Dropping it would slide every later index up by one and the
-       highlight would run a word ahead of the voice for the rest of the
-       sentence. With it kept, the pause simply lights nothing, which is what
-       is actually happening. */
-    const els = [];
-    for(let j = 0; j < MD.spans.length; j++){
-      const sp = MD.spans[j];
-      if(sp.s < b && sp.e > a) els.push(sp.el);
-    }
-    out.push({els: els, t: tok.t, d: (tok.d != null ? tok.d : tok.t)});
-  }
-  wordCache.set(i, out);
-  return out;
-}
-
-function mdHighlightWordAt(i, mediaTime){
-  const spans = mdWordSpans(i);
-  if(!spans.length) return;
-  const t = mediaTime + WORD_LEAD + curOffsetSec();
-  let lo = 0, hi = spans.length - 1, k = -1;
-  while(lo <= hi){
-    const m = (lo + hi) >> 1;
-    if(spans[m].t <= t){ k = m; lo = m + 1; } else { hi = m - 1; }
-  }
-  if(k === spans.length - 1 && spans[k].d != null && t > spans[k].d + 0.12) k = -1;
-  if(k === CLK.lastWord) return;
-  CLK.lastWord = k;
-  for(let j = 0; j < MDLIT.now.length; j++) MDLIT.now[j].classList.remove("now");
-  MDLIT.now = (k >= 0) ? spans[k].els.slice() : [];
-  if(MDLIT.now && MDLIT.now.length) keepWordVisible(MDLIT.now[0]);
-  for(let j = 0; j < MDLIT.now.length; j++) MDLIT.now[j].classList.add("now");
-}
-
-/* Tapping a word reads from that sentence, which is what tapping a sentence
-   has always done in plain text. Without this a Markdown text cannot be
-   started from the middle at all. */
-function mdSentenceAt(el){
-  const r = ST.spans || [];
-  let hit = null;
-  for(let j = 0; j < MD.spans.length; j++) if(MD.spans[j].el === el) hit = MD.spans[j];
-  if(!hit) for(let j = 0; j < (MD.gaps||[]).length; j++)
-    if(MD.gaps[j].el === el) hit = MD.gaps[j];
-  if(!hit) return -1;
-  for(let i = 0; i < r.length; i++)
-    if(hit.s >= r[i][0] && hit.e <= r[i][1]) return i;
-  return -1;
-}
-
-/* What the current text turned out to be, and the spans it was built from.
-   `pending` carries the parse made before /api/prepare was called across to
-   renderDoc, so the nodes are MOVED into the page rather than parsed twice. */
 const MD = {on:false, root:null, spans:[], gaps:[], spoken:"",
             pending:null, mapped:false};
 
 /* ---------- rendering the document ---------- */
 function renderDoc(){
-  const doc = $("#doc"); doc.innerHTML = ""; wordCache.clear();
+  const doc = $("#doc"); doc.innerHTML = ""; 
   /* BACK TO THE TOP, ALWAYS. The reader keeps 78vh of blank page after the
      last word so the final sentence can also travel to the top. Nothing reset
      the scroll when a new text arrived, so a reader left scrolled down showed
@@ -8619,7 +3614,6 @@ function renderDoc(){
   let pre = MD.pending; MD.pending = null;
   MD.on = false; MD.root = null; MD.spans = []; MD.gaps = [];
   MD.spoken = ""; MD.mapped = false;
-  try{ mdUnlight(); }catch(e){}
   /* A source editor left holding the PREVIOUS text would commit that text
      over this one the moment EDIT was left. */
   const _ta = $("#mdEdit"); if(_ta){ _ta.value = ""; _ta.classList.remove("on"); }
@@ -8629,6 +3623,7 @@ function renderDoc(){
   if(!pre && ST.source && looksLikeMarkdown(ST.source)) pre = mdPrepare(ST.source);
   if(pre){
     MD.on = true; MD.root = pre.root; MD.spans = pre.spans;
+    MD.at = new Map(pre.spans.map(x=>[x.el, x.s]));
     MD.gaps = pre.gaps || []; MD.spoken = pre.spoken;
     /* The spans were numbered against OUR string. The sentence offsets came
        from the server, numbered against ITS string. If the two are not the
@@ -8638,14 +3633,13 @@ function renderDoc(){
     MD.mapped = (typeof ST.spoken === "string" && ST.spoken === pre.spoken);
     while(pre.root.firstChild) doc.appendChild(pre.root.firstChild);
     doc.classList.add("md");
-    prefetch(0); prefetch(1); prefetch(2);
     return;
   }
   doc.classList.remove("md");
   ST.sentences.forEach((s,i)=>{
     const span = document.createElement("span");
     span.className = "sent"; span.dataset.i = i;
-    span.textContent = s + " ";
+    span.textContent = s + "\n";      /* a line end closes a sentence for the engine */
     /* No handler of its own any more. THE GESTURE ON THE TEXT IS ONE THING
        and it belongs to the whole reading area, not to a sentence: see
        wireCenterTaps. A span that also answered taps would mean the same
@@ -8653,110 +3647,17 @@ function renderDoc(){
        or in the margin beside it. */
     doc.appendChild(span);
   });
-  // start synthesising the opening sentences straight away
-  prefetch(0); prefetch(1); prefetch(2);
-}
-function sentEl(i){ return $(`#doc .sent[data-i="${i}"]`); }
-
-
-function ensureWordSpans(i){
-  if(MD.mapped) return mdWordSpans(i);
-  if(wordCache.has(i)) return wordCache.get(i);
-  const el = sentEl(i); if(!el) return [];
-  const tokens = boundsCache.get(i);
-  if(!tokens || !tokens.length) return [];      /* timings not loaded yet */
-  const text = ST.sentences[i];
-  el.textContent = ""; const spans = []; let p = 0;
-  tokens.forEach(tok=>{
-    if(tok.s > p) el.appendChild(document.createTextNode(text.slice(p, tok.s)));
-    const w = document.createElement("span");
-    w.className = "w"; w.textContent = text.slice(tok.s, tok.e);
-    el.appendChild(w); spans.push({el:w, t:tok.t, d:(tok.d!=null?tok.d:tok.t)}); p = tok.e;
-  });
-  if(p < text.length) el.appendChild(document.createTextNode(text.slice(p)));
-  el.appendChild(document.createTextNode(" "));
-  wordCache.set(i, spans); return spans;
-}
-function highlightWordAt(i, mediaTime){
-  if(MD.mapped) return mdHighlightWordAt(i, mediaTime);
-  const spans = wordCache.get(i) || ensureWordSpans(i);
-  if(!spans || !spans.length) return;
-  /* `mediaTime` is the predicted media-clock time (seconds). Add the small
-     perceptual lead and the user's per-voice nudge, then binary-search for the
-     last word whose start is <= t. Binary search keeps this O(log n) so even a
-     very long sentence highlights with zero cost per frame. */
-  const t = mediaTime + WORD_LEAD + curOffsetSec();
-  let lo = 0, hi = spans.length - 1, k = -1;
-  while(lo <= hi){
-    const m = (lo + hi) >> 1;
-    if(spans[m].t <= t){ k = m; lo = m + 1; } else { hi = m - 1; }
-  }
-  /* release the final word once the clip is clearly past its end, so it does
-     not stay stuck lit; the sentence-level highlight remains. */
-  if(k === spans.length - 1 && spans[k].d != null && t > spans[k].d + 0.12){
-    k = -1;
-  }
-  if(k === CLK.lastWord) return;          /* nothing changed: skip DOM writes */
-  CLK.lastWord = k;
-  spans.forEach((o, wi)=> o.el.classList.toggle("now", wi === k));
-  if(k >= 0) keepWordVisible(spans[k].el);
-}
-function clearWords(i){
-  cancelLag();
-  CLK.lastWord = -2;
-  if(MD.mapped){
-    for(let j = 0; j < MDLIT.now.length; j++) MDLIT.now[j].classList.remove("now");
-    MDLIT.now = []; return;
-  }
-  const sp = wordCache.get(i); if(sp) sp.forEach(o=>o.el.classList.remove("now"));
 }
 
-/* ---------- highlight ---------- */
-function highlight(i, paused){
-  CLK.lastWord = -2; savePos(i);
-  /* A Markdown text has no .sent elements: a sentence is a RANGE of word
-     spans. Same idea, same classes, different container. */
-  if(MD.mapped){ mdHighlight(i, paused); updateCounter(); return; }
-  document.querySelectorAll("#doc .sent.active, #doc .sent.paused")
-    .forEach(e=>e.classList.remove("active","paused"));
-  const el = sentEl(i); if(!el) return;
-  el.classList.add(paused ? "paused" : "active");
-  sentenceToTop(el);
-  updateCounter();
-}
-/* ---------- how long is left ----------
-   Nothing knows the true length of a text until every clip has been made,
-   and making them all up front would defeat the point of a cache that only
-   builds what is needed. So this measures what it can and reasons about the
-   rest: any sentence already spoken has a real duration in the bounds cache,
-   and the ratio of seconds to characters from those is applied to the
-   sentences not yet made. Before anything has been spoken it falls back to
-   about fourteen and a half characters a second, which is close enough for a
-   number that is only ever a guide.
 
-   The two pauses and the speed are all folded in, because a two second pause
-   between words on a long text is not a rounding error, it is half an hour. */
-function estRate(){
-  let mc = 0, ms = 0;
-  (ST.sentences || []).forEach((s, i) => {
-    const t = boundsCache.get(i);
-    if(t && t.length){ mc += (s || "").length; ms += t[t.length - 1].d || 0; }
-  });
-  return (mc > 60 && ms > 0) ? (ms / mc) : (1 / 14.5);
-}
-function estSeconds(from){
-  const S = ST.sentences || [];
-  if(!S.length) return 0;
-  const rate = estRate(), sp = Math.max(0.25, ST.speed || 1);
-  let sec = 0, n = 0;
-  for(let i = Math.max(0, from | 0); i < S.length; i++){
-    const s = S[i] || "";
-    sec += (s.length * rate) / sp;
-    n++;
-  }
-  sec += Math.max(0, n - 1) * (ST.gap || 0);   /* may be negative: overlap */
-  return Math.max(0, sec);
-}
+
+
+
+
+
+
+
+
 function fmtTime(s){
   s = Math.round(s);
   if(s < 1) return "0:00";
@@ -8764,321 +3665,52 @@ function fmtTime(s){
   const pad = v => String(v).padStart(2, "0");
   return h ? (h + ":" + pad(m) + ":" + pad(q)) : (m + ":" + pad(q));
 }
+/* a rough clock: 14.5 letters a second at 1x */
+function secondsLeft(){
+  let n = 0; for(let i=ST.idx;i<ST.sentences.length;i++) n += ST.sentences[i].length;
+  return n / 14.5 / (window.MAV ? MAV.speedNow() : 1);
+}
+
+/* ---------- reading aloud: the Ebook Reader engine, through window.MAV (ma_voice.js) ---------- */
+function togglePlay(){ window.MAV && MAV.toggle(); }
+function resume(){ window.MAV && MAV.play(); }
+function pause(){ window.MAV && MAV.pause(); }
+function stop(){ pause(); }
+function next(){ window.MAV && MAV.step(1); }
+function prev(){ window.MAV && MAV.step(-1); }
+/* The library counts sentences as the server cut them, so his saved places keep their meaning: a place in the page
+   becomes the server's sentence number, and back. */
+function sentenceOf(node){
+  let e = node.nodeType === 3 ? node.parentElement : node;
+  if(!MD.on){ const x = e.closest(".sent"); return x ? +x.dataset.i : 0; }
+  const w = MD.at.get(e.closest(".w"));
+  if(w === undefined || !MD.mapped) return 0;
+  let i = 0; while(i+1 < ST.spans.length && ST.spans[i+1][0] <= w) i++;
+  return i;
+}
+function nodeOf(i){
+  if(!i) return null;
+  let e = null;
+  if(!MD.on) e = $(`#doc .sent[data-i="${i}"]`);
+  else if(MD.mapped && ST.spans[i]){ const x = MD.spans.find(x=>x.s >= ST.spans[i][0]); e = x && x.el; }
+  return e ? document.createTreeWalker(e, NodeFilter.SHOW_TEXT).nextNode() : null;
+}
+const voicePage = {
+  place(r){ ST.idx = sentenceOf(r.startContainer); updateCounter(); savePos(ST.idx); },
+  loop: ()=> ST.loop,
+  changed(on){ if(on !== ST.playing){ ST.playing = on; setPlayIcon(on); if(on) setStatus(""); } updateCounter(); },
+};
 function updateCounter(){
   const n = ST.sentences.length, el = $("#counter");
   if(el){
     el.innerHTML = (n ? (ST.idx + 1) : 0) + " / " + n +
-                   "<b>" + (n ? fmtTime(estSeconds(ST.idx)) : "0:00") + "</b>";
+                   "<b>" + (n ? fmtTime(secondsLeft()) : "0:00") + "</b>";
   }
   $("#barFill").style.width = (n? ((ST.idx)/(n))*100 : 0) + "%";
 }
 
-function follow(){
-  rafId = null;
-  if(!ST.playing){ return; }
-  const el = active();
-  /* advance our predicted media clock from the element's (coarsely updating)
-     currentTime, then highlight from the smooth prediction */
-  /* word gap first: it may have changed the rate this clip is running at, or
-     stopped it dead inside a quiet, and the clock has to be told which. */
-  const wf = wordGap(WG, el, silCache.get(ST.idx), ()=>ST.playing);
-  const mt = clockSample(el.currentTime || 0, ST.speed * wf, wf !== 0);
-  if(ST.wordhl){ highlightWordAt(ST.idx, mt); }
-  /* Hand the sentence over ourselves instead of waiting for the browser to
-     fire 'ended'. That event arrives late and by an amount that varies clip
-     to clip, and it was a real part of the stutter: by the time it landed,
-     nothing was being asked to play. We cross a hair before the end (or, on a
-     negative gap, that much earlier still) and only once the next clip is
-     genuinely decoded and waiting, so the two run into each other seamlessly. */
-  const dur = el.duration;
-  if(!handedOff && ST.gap <= 0 && dur && isFinite(dur)){
-    const ni = ST.idx + 1;
-    const cross = dur + Math.min(ST.gap, -HANDOFF_LEAD);
-    if(ni < ST.sentences.length && el.currentTime >= cross && nextReady(ni)){
-      /* on a negative sentence pause this clip keeps sounding under the next
-         one, so make sure it is running at the plain speed as it goes. */
-      try{ el.playbackRate = ST.speed; }catch(e){}
-      handedOff = true; startAt(ni, true); return;
-    }
-  }
-  const frac = el.duration ? el.currentTime/el.duration : 0;
-  const n = ST.sentences.length;
-  $("#barFill").style.width = (n? ((ST.idx+frac)/n)*100 : 0) + "%";
-  rafId = requestAnimationFrame(follow);
-}
 
-/* ---------- prefetch ----------
-   The audio for a sentence is synthesised by the server on first request, so
-   if we only ask for it when it is needed the player sits in silence waiting.
-   v23 fetched each clip ahead of time and then threw the bytes away, trusting
-   the browser cache to still have them. It usually did, but a cache lookup is
-   not free and a revalidation round trip certainly is not, so every sentence
-   change paid a small unpredictable tax and the reading kept catching. Now the
-   fetched body is kept as a blob URL: setting src on it touches no network and
-   no disk at all. Three sentences are held ready at all times, and the ones
-   far behind are released so a long text does not accumulate every clip. */
-const PREFETCH_AHEAD = 3;       // sentences kept fetched ahead of the one playing
-const HANDOFF_LEAD = 0.04;      // cross to the next clip this early, in seconds
-const warmed = new Map();       // "tid/vkey/idx" -> promise, so we ask only once
-const clipUrls = new Map();     // "tid/vkey/idx" -> blob: URL of the finished mp3
-function warmKey(i){ return ST.tid+"/"+ST.vkey+"/"+i; }
-function clearWarm(){
-  warmed.clear();
-  clipUrls.forEach(u=>{ try{ URL.revokeObjectURL(u); }catch(e){} });
-  clipUrls.clear();
-  armed = { slot:-1, idx:-1 }; armWanted = -1;
-}
-function clipSrc(i){
-  const k = warmKey(i);
-  return clipUrls.has(k) ? clipUrls.get(k) : audioUrl(i);
-}
-function warmUnit(i){
-  if(i<0 || i>=ST.sentences.length || !ST.tid) return Promise.resolve();
-  const k = warmKey(i);
-  if(warmed.has(k)) return warmed.get(k);
-  const p = api(audioUrl(i))
-    .then(r => r.ok ? r.blob() : null)
-    .then(b => {
-      if(!b) return null;
-      const u = URL.createObjectURL(b);
-      clipUrls.set(k, u);
-      // it may have landed after we tried to arm it; arm it now that it is here
-      if(armWanted === i && armed.idx !== i) armNext(ST.idx);
-      return u;
-    })
-    .catch(()=>{ warmed.delete(k); return null; });
-  warmed.set(k, p);
-  return p;
-}
-function prefetch(i){
-  if(i<0 || i>=ST.sentences.length) return;
-  if(!boundsCache.has(i)){
-    api(boundsUrl(i)).then(r=>r.ok?r.json():{tokens:[]})
-      .then(d=>{ fbNote(d); boundsCache.set(i,(d&&d.tokens)||[]);
-                 silCache.set(i,(d&&d.sil)||[]); }).catch(()=>{});
-  }
-  warmUnit(i);
-}
-/* keep three sentences ready while the current one plays */
-function prefetchAhead(i){
-  for(let k=1;k<=PREFETCH_AHEAD;k++) prefetch(i+k);
-  trimClips(i);
-}
-function trimClips(i){
-  const pre = ST.tid+"/"+ST.vkey+"/";
-  clipUrls.forEach((u,k)=>{
-    const n = parseInt(k.slice(k.lastIndexOf("/")+1),10);
-    if(!k.startsWith(pre) || n < i-3 || n > i+PREFETCH_AHEAD+2){
-      try{ URL.revokeObjectURL(u); }catch(e){}
-      clipUrls.delete(k); warmed.delete(k);
-    }
-  });
-}
-/* ---------- the spare element ----------
-   While one sentence speaks, the next is loaded into an element that is not
-   playing and left sitting at readyState 4. The handover is then a swap and a
-   play() on the same tick, with nothing to fetch and nothing to decode. */
-function freeSlot(){
-  for(let k=1;k<players.length;k++){
-    const s = (cur+k) % players.length;
-    if(s !== armed.slot && players[s].paused) return s;
-  }
-  for(let k=1;k<players.length;k++){
-    const s = (cur+k) % players.length;
-    if(players[s].paused) return s;
-  }
-  return (cur+1) % players.length;
-}
-function armNext(i){
-  const ni = i + 1;
-  armWanted = ni;
-  if(ni >= ST.sentences.length){ armed = { slot:-1, idx:-1 }; return; }
-  if(armed.idx === ni && armed.slot >= 0 && armed.slot !== cur) return;
-  const slot = freeSlot();
-  if(slot === cur) return;
-  const el = players[slot];
-  try{ el.pause(); }catch(e){}
-  el.onended = null; el.onerror = null;
-  el.src = clipSrc(ni);
-  el.playbackRate = ST.speed; el.volume = ST.volume/100;
-  try{ el.load(); }catch(e){}
-  armed = { slot: slot, idx: ni };
-}
-function nextReady(ni){
-  if(armed.idx !== ni || armed.slot < 0) return false;
-  return players[armed.slot].readyState >= 3;   // HAVE_FUTURE_DATA
-}
-function silenceOthers(){
-  players.forEach((p,k)=>{ if(k!==cur){ try{ p.pause(); }catch(e){} } });
-}
 
-/* ---------- the pause between words ----------
-   `runs` is the clip's silence map from the server: [[from,to],...] seconds,
-   every quiet stretch that sits between two words rather than inside one. The
-   server found them with the same two-band envelope the word highlight is
-   built on, and pulled each one in by 18 ms at both ends, so a run's start is
-   already safely inside real silence and never on the tail of an s or an f.
-
-   Both players keep their own little state object, because online and offline
-   can never be speaking at the same time but the offline one has its own
-   audio element. `held` is the index of the run we have already waited in, so
-   we stop once per silence rather than once per frame. */
-function makeWG(){ return { hold:null, held:-1 }; }
-const WG = makeWG(), OWG = makeWG();
-function wgReset(w){
-  if(w.hold){ clearTimeout(w.hold); w.hold = null; }
-  w.held = -1;
-}
-function wgRunAt(runs, t){        /* binary search: zero cost per frame */
-  let lo = 0, hi = runs.length - 1;
-  while(lo <= hi){
-    const m = (lo + hi) >> 1;
-    if(t < runs[m][0]) hi = m - 1;
-    else if(t > runs[m][1]) lo = m + 1;
-    else return m;
-  }
-  return -1;
-}
-/* Returns 1 while the clip is running and 0 while it is stopped inside a
-   silence. The caller feeds that straight to the media clock, so the word
-   highlight stands still exactly as long as the voice does.
-
-   Note what is NOT here any more: playbackRate. It is never read and never
-   written on this path. The clip plays at the speed the speed control set and
-   at no other speed, ever. The only thing this function can do is stop it and
-   start it again, and it only ever does that inside measured silence. */
-function wordGap(w, el, runs, isOn){
-  return 1;                                 /* the word pause was removed */
-  /* eslint-disable no-unreachable */
-  if(w.hold) return 0;
-  if(!ST.wgap) return 1;
-  if(!runs || !runs.length) return 1;       /* nothing measured for this clip */
-  const k = wgRunAt(runs, el.currentTime || 0);
-  if(k < 0) return 1;                       /* we are inside a word */
-  if(k === w.held) return 1;                /* already waited in this one */
-  /* We are inside a between-word silence we have not stopped in yet. Stop
-     here, at the start of it rather than in the middle, because the run has
-     already been trimmed inward and its start is the earliest moment that is
-     certainly quiet. Then start again after the wait. */
-  w.held = k;
-  try{ el.pause(); }catch(e){}
-  w.hold = setTimeout(()=>{
-    w.hold = null;
-    if(isOn()){ const p = el.play(); if(p && p.catch) p.catch(()=>{}); }
-  }, ST.wgap * 1000);
-  return 0;
-}
-function loadBounds(i){
-  if(boundsCache.has(i)) return Promise.resolve(boundsCache.get(i));
-  return api(boundsUrl(i)).then(r=>r.ok?r.json():{tokens:[]})
-    .then(d=>{ fbNote(d); const t=(d&&d.tokens)||[]; boundsCache.set(i,t);
-               silCache.set(i,(d&&d.sil)||[]); return t; })
-    .catch(()=>{ boundsCache.set(i,[]); silCache.set(i,[]); return []; });
-}
-
-/* ---------- core playback ---------- */
-function startAt(i, viaHandoff){
-  atEnd = false;
-  stopOffline();
-  cancelGap(); wgReset(WG); i = clampIdx(i);
-  let el;
-  if(armed.idx === i && armed.slot >= 0 && armed.slot !== cur){
-    cur = armed.slot; el = players[cur];   /* already loaded and waiting */
-    armed = { slot:-1, idx:-1 };
-  } else {
-    cur = freeSlot(); el = players[cur];
-    if(armed.slot === cur) armed = { slot:-1, idx:-1 };
-    try{ el.pause(); }catch(e){}
-    el.onended = null; el.onerror = null;
-    el.src = clipSrc(i);
-  }
-  /* a jump or a fresh start silences everything else; a handover deliberately
-     does not, because on a negative gap the previous clip is still speaking */
-  if(!viaHandoff) silenceOthers();
-  try{ el.currentTime = 0; }catch(e){}
-  ST.idx = i; ST.playing = true; handedOff = false;
-  highlight(i, false); setPlayIcon(true);
-  el.playbackRate = ST.speed; el.volume = ST.volume/100;
-  clockReset(0);                          /* fresh sentence: restart the clock */
-  const seq = ++playSeq;
-  el.onended = ()=> onEnded(i, seq);
-  el.onerror = ()=> setStatus("Could not load sentence "+(i+1)+".");
-  loadBounds(i).then(()=>{ if(ST.wordhl && ST.idx===i) ensureWordSpans(i); });
-  prefetchAhead(i);
-  armNext(i);
-  const p = el.play(); if(p && p.catch) p.catch(()=>{});
-  if(!rafId) rafId = requestAnimationFrame(follow);
-  setStatus("");
-}
-/* A text that has finished is FINISHED. Pressing play on it starts the text
-   again from the beginning rather than replaying the last sentence, which is
-   the only reading of the button that makes sense once the end is reached.
-   A FLAG rather than an inference: "on the last sentence and its audio has
-   ended" is also true after a deliberate jump to the last sentence, and those
-   two situations deserve different answers. */
-let atEnd = false;
-function onEnded(i, seq){
-  if(!ST.playing) return;
-  if(seq !== playSeq) return;   /* an overlapped predecessor finishing: ignore */
-  if(handedOff) return;         /* follow() already crossed over */
-  const ni = i + 1;
-  if(ni >= ST.sentences.length){
-    if(ST.loop){ startAt(0); return; }
-    atEnd = true;
-    ST.playing = false; setPlayIcon(false); highlight(i, true);
-    setStatus("Finished."); return;
-  }
-  if(ST.gap > 0){
-    highlight(i, true);
-    gapTimer = setTimeout(()=>{ gapTimer=null; if(ST.playing) startAt(ni); },
-                          ST.gap*1000);
-  } else { startAt(ni); }
-}
-function cancelGap(){ if(gapTimer){ clearTimeout(gapTimer); gapTimer=null; } }
-
-function resume(){
-  stopOffline();
-  if(atEnd){ atEnd = false; jumpTo(0, true); return; }
-  const el = active();
-  if(el.src && el.currentTime>0 && !el.ended){
-    ST.playing = true; setPlayIcon(true); highlight(ST.idx, false);
-    el.playbackRate = ST.speed; el.volume = ST.volume/100;
-    clockReset(el.currentTime);           /* re-anchor where we paused */
-    el.play(); if(!rafId) rafId = requestAnimationFrame(follow); setStatus("");
-    prefetchAhead(ST.idx); armNext(ST.idx);
-  } else { startAt(ST.idx); }
-}
-function pause(){
-  cancelGap(); ST.playing = false; setPlayIcon(false);
-  players.forEach(p=>{ try{ p.pause(); }catch(e){} });
-  highlight(ST.idx, true); setStatus("Paused.");
-}
-function togglePlay(){ if(ST.playing) pause(); else resume(); }
-function stop(){
-  /* deliberately NOT clearing atEnd: stopping a text that has already
-     finished leaves it finished, so play still starts it again from the top */
-  cancelGap(); ST.playing = false; setPlayIcon(false);
-  players.forEach(p=>{ try{ p.pause(); p.currentTime=0; }catch(e){} });
-  highlight(ST.idx, true); clearWords(ST.idx);
-  $("#barFill").style.width = (ST.idx/Math.max(1,ST.sentences.length))*100 + "%";
-  setStatus("Stopped.");
-}
-function jumpTo(i, play){
-  atEnd = false;
-  i = clampIdx(i); ST.idx = i; cancelGap();
-  handedOff = false; armed = { slot:-1, idx:-1 };
-  if(play){ startAt(i); }
-  else{
-    players.forEach(p=>{ try{ p.pause(); }catch(e){} });
-    ST.playing=false; setPlayIcon(false); highlight(i, true);
-    clearWords(i); setStatus("");
-  }
-}
-function prev(){ jumpTo(ST.idx-1, ST.playing); }
-function next(){ jumpTo(ST.idx+1, ST.playing); }
-
-/* ---------- tune ---------- */
-// Tidal-style transport glyphs: filled play triangle, two rounded pause bars
 const ICON_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.5v13a1 1 0 0 0 1.53.85l10.2-6.5a1 1 0 0 0 0-1.7L8.53 4.65A1 1 0 0 0 7 5.5z"/></svg>';
 const ICON_PAUSE = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6.4" y="4.8" width="3.9" height="14.4" rx="1.95"/><rect x="13.7" y="4.8" width="3.9" height="14.4" rx="1.95"/></svg>';
 function setPlayIcon(on){ $("#playBtn").innerHTML = on ? ICON_PAUSE : ICON_PLAY;
@@ -9113,16 +3745,9 @@ function mediaSetup(){
   if(!("mediaSession" in navigator)) return;
   const ms = navigator.mediaSession;
   const bind = (name, fn)=>{ try{ ms.setActionHandler(name, fn); }catch(e){} };
-  /* Whichever reader is actually sounding is the one a headphone button
-     drives. Falling back to which view is open would be wrong: the offline
-     reader can be playing while its list is on screen. */
-  const offOpen = ()=> OFF.playing ||
-    (!ST.playing && !$("#offlineReaderView").classList.contains("hidden"));
-  bind("play",  ()=> offOpen() ? offToggle() : togglePlay());
-  bind("pause", ()=> offOpen() ? offToggle() : togglePlay());
-  bind("previoustrack", ()=> offOpen() ? offPrev() : prev());
-  bind("nexttrack",     ()=> offOpen() ? offNext() : next());
-  bind("stop", ()=>{ try{ stop(); }catch(e){} try{ stopOffline(); }catch(e){} });
+  bind("play", togglePlay); bind("pause", togglePlay);
+  bind("previoustrack", prev); bind("nexttrack", next);
+  bind("stop", stop);
 }
 
 function mediaTitle(t, sub){
@@ -9136,32 +3761,14 @@ function mediaTitle(t, sub){
   }catch(e){}
 }
 function setText(sel, t){ const e=$(sel); if(e) e.textContent = t; }
-function applySpeed(){
-  const t = ST.speed.toFixed(2);
-  { const e=$("#speedVal"); if(e) e.innerHTML = t+"&times;"; }
-  setText("#spdNum", t); setText("#spdNum2", t);
-  players.forEach(p=>p.playbackRate = ST.speed);
-  try{ OFF.audio.playbackRate = ST.speed; OFF.audioB.playbackRate = ST.speed; }
-  catch(e){}
-  /* nothing to undo here in v3: the word pause never touches playbackRate,
-     so this is the only place in the app that sets it. */
-  try{ updateCounter(); }catch(e){}
-}
+
 function applyVolume(){
   $("#volVal").textContent = ST.volume+"%"; $("#volRange").value = ST.volume;
-  players.forEach(p=>p.volume = ST.volume/100);
-  try{ OFF.audio.volume = ST.volume/100; OFF.audioB.volume = ST.volume/100; }
-  catch(e){}
+  if(window.MAV) MAV.player.volume = ST.volume/100;
 }
-function applyLag(){
-  setText("#lagNum", ST.lag.toFixed(2));
-}
-function applyGap(){
-  const t = ST.gap.toFixed(2);
-  setText("#gapVal", t); setText("#gapNum", t); setText("#gapNum2", t);
-  try{ updateCounter(); }catch(e){}
-}
-function applyWgap(){ /* the word pause was removed */ }
+
+
+
 /* A size that is not a number used to arrive exactly as it was found. The
    reader's state file is written by the browser and read back with no
    arithmetic in between, so a corrupted file, an older build, or somebody
@@ -9434,40 +4041,18 @@ function applyHiColors(){
   b.setProperty("--sent-fg", relLum(s)>0.55 ? "#14160c" : "#f4f6ee");
   b.setProperty("--wordbg", rgbStr(w));
   b.setProperty("--wordfg", rgbStr(f));
+  $("#litCss").textContent = "::highlight(mantra-sent){background-color:"+rgbStr(s)+";color:"+(relLum(s)>0.55?"#14160c":"#f4f6ee")+"}" +
+    (ST.wordhl ? "::highlight(mantra-word){background-color:"+rgbStr(w)+";color:"+rgbStr(f)+"}" : "");
   syncRgbInputs();
 }
 function applyWordHl(){
   document.body.classList.toggle("wordhl", ST.wordhl);
   $("#wordExp").classList.toggle("on", ST.wordhl);
-  if(!ST.wordhl){ clearWords(ST.idx); return; }
-  if(!ST.playing && ST.tid){
-    loadBounds(ST.idx).then(()=>{ if(ST.wordhl)
-      highlightWordAt(ST.idx, active().currentTime); });
-  }
+  applyHiColors();
 }
-/* tap the number itself to come back to the resting value */
-function resetTune(kind){
-  if(kind==="speed"){ ST.speed = 1.0; applySpeed(); toast("Speed 1.00"); }
-  else if(kind==="gap"){ ST.gap = 0.0; applyGap(); toast("Sentence pause 0.00"); }
-  else if(kind==="lag"){ ST.lag = 0.0; applyLag(); toast("Jumps at once"); }
 
-  else return;
-  persist();
-}
 function step(kind, d){
-  if(kind==="speed"){
-    ST.speed = Math.max(SPEED_MIN, Math.min(SPEED_MAX,
-                 Math.round((ST.speed + d*SPEED_STEP)*100)/100));
-    applySpeed();
-  } else if(kind==="gap"){
-    ST.gap = Math.max(GAP_MIN, Math.min(GAP_MAX,
-               Math.round((ST.gap + d*GAP_STEP)*100)/100));
-    applyGap();
-  } else if(kind==="lag"){
-    ST.lag = Math.max(LAG_MIN, Math.min(LAG_MAX,
-                Math.round((ST.lag + d*LAG_STEP)*100)/100));
-    applyLag();
-  } else if(kind==="size"){
+  if(kind==="size"){
     /* A pinch can leave the size between two steps. A+ and A- put it back
        on one: round first, then move, or the buttons would carry the
        fraction forever and never land on the number they print. */
@@ -9486,8 +4071,6 @@ function refreshToggles(){
   document.body.classList.toggle("notabs", !!ST.hideTabs);
   { const b=$("#adbTog"); if(b) b.classList.toggle("on", !!ST.adbMode); }
   { const b=$("#chromeTog"); if(b) b.classList.toggle("on", ST.browser !== "auto"); }
-  { const b=$("#voiceBarTog"); if(b) b.classList.toggle("on", !!ST.voiceBar); }
-  document.body.classList.toggle("nobar", !ST.voiceBar);
   document.body.classList.toggle("hasfloat", !!ST.floatPaste);
   document.body.classList.toggle("hasfloatf", !!ST.floatFull);
   document.body.classList.toggle("hasfloats", !!ST.floatSwap);
@@ -9509,16 +4092,13 @@ function openSheet(){
 function closeSheet(){
   $("#backdrop").classList.remove("show"); $("#sheet").classList.remove("show");
   document.body.classList.remove("sheetopen");
-  try{ stopPreview(); }catch(e){}
-  try{ stopCroPreview(); }catch(e){}
   try{ persistNow(); }catch(e){}
 }
 
 function setStatus(s){ $("#status").textContent = s || ""; }
 
 /* ---------- views ---------- */
-const V2_VIEWS = ["homeView","readerView","offlineView",
-                 "offlineReaderView","helpView"];
+const V2_VIEWS = ["homeView","readerView","helpView"];
 function hideAllViews(){ setFullread(false);
   V2_VIEWS.forEach(id=>{ const e=$("#"+id);
   if(e) e.classList.add("hidden"); }); }
@@ -9530,39 +4110,17 @@ function showHome(){ hideAllViews(); $("#homeView").classList.remove("hidden");
 function showReader(){ hideAllViews(); $("#readerView").classList.remove("hidden");
   document.body.classList.remove("onhome");
   document.body.classList.add("inreader"); setTab("home"); syncFloatPlay(); }
-function showOfflineList(){ hideAllViews();
-  $("#offlineView").classList.remove("hidden");
-  document.body.classList.remove("inreader","onhome"); setTab("offline"); loadOffline(); }
-function showOfflineReader(){ hideAllViews();
-  $("#offlineReaderView").classList.remove("hidden");
-  document.body.classList.remove("onhome","inreader"); setTab("offline");
-  syncFloatPlay(); }
-function showHelp(){ hideAllViews(); $("#helpView").classList.remove("hidden");
-  document.body.classList.remove("inreader","onhome"); setTab("help"); }
-function goTab(name){
-  if(name==="offline"){ showOfflineList(); }
-  else if(name==="help"){ showHelp(); }
-  else { showHome(); }
-}
+
 
 /* Done: stop everything, wipe the current reading session from memory, close
    any open settings, and drop back to the paste screen ready for fresh text.
    Settings (voice, speed, theme, fonts, etc.) are kept, only the text is reset. */
 function doneReset(){
-  cancelGap();
+  if(window.MAV) MAV.close();
   ST.playing = false; setPlayIcon(false);
-  players.forEach(p=>{ try{ p.pause(); p.currentTime=0; p.removeAttribute("src"); p.load(); }catch(e){} });
-  if(rafId){ cancelAnimationFrame(rafId); rafId=null; }
-  handedOff = false; clearWarm();
-  boundsCache.clear(); silCache.clear(); wordCache.clear();
   ST.tid=""; ST.title=""; ST.sentences=[]; ST.idx=0;
   $("#doc").innerHTML=""; $("#readerTitle").textContent="";
   $("#barFill").style.width="0%"; updateCounter(); setStatus("");
-  // also close any offline session so the X clears everything
-  try{ stopOffline(); }catch(e){}
-  OFF.man=null; OFF.name=""; OFF.sents=[]; OFF.idx=0; OFF.lastWord=-2;
-  const od=$("#offDoc"); if(od) od.innerHTML="";
-  const ot=$("#offTitle"); if(ot) ot.textContent="";
   markSession();
   closeSheet();
   $("#pasteBox").value=""; updatePasteHint();
@@ -9583,7 +4141,7 @@ function prepareBody(text){
   return JSON.stringify(pre ? {text: text, spoken: pre.spoken} : {text: text});
 }
 function openPayload(p, autoplay){
-  stopOnline(); stopOffline();
+  if(window.MAV) MAV.close();
   ST.tid = p.id; ST.title = p.title || "Untitled";
   ST.sentences = p.sentences || []; ST.idx = 0;
   /* What was pasted, markers and all. Older texts were saved already cleaned,
@@ -9593,18 +4151,17 @@ function openPayload(p, autoplay){
      it. Speech and highlight share these coordinates. */
   ST.spoken = (typeof p.spoken === "string") ? p.spoken : "";
   ST.spans  = Array.isArray(p.spans) ? p.spans : [];
-  handedOff = false; clearWarm(); boundsCache.clear(); silCache.clear();
   $("#readerTitle").textContent = ST.title;
   renderDoc(); markSession(); updateCounter(); showReader();
   /* Continue where it was left (v3.51), like a film in a player. "Remember
      position" off, or a text never opened before, starts at the top. */
   let at = (ST.resume && p.pos>0 && p.pos<ST.sentences.length-1) ? Math.round(p.pos) : 0;
   POS_SENT = at;
-  prefetchAhead(at-1);
-  if(autoplay){ startAt(at); }
-  else{ ST.idx = at; highlight(at, true); setPlayIcon(false); ST.playing=false;
-        setStatus(at ? "Continues from sentence "+(at+1)+" of "+ST.sentences.length+". Press play."
-                     : "Press play to start."); }
+  ST.idx = at; updateCounter();
+  if(window.MAV) MAV.open(p.id, nodeOf(at));
+  if(autoplay) resume();
+  else setStatus(at ? "Continues from sentence "+(at+1)+" of "+ST.sentences.length+". Press play."
+                    : "Press play to start.");
   loadLibrary();
 }
 let POS_SENT = -1, POS_TIMER = 0;
@@ -9662,11 +4219,7 @@ function renderLibrary(){
     if(m.summary) row.querySelector(".lsum").textContent = m.summary;
     row.insertBefore(mkSelbox(LIB_SEL.has(m.id)), row.firstChild);
     const btns = [
-      mkBtn("Open","iconbtn open",()=>openText(m.id)),
-      mkBtn("Export","iconbtn exp",()=>exportText(m.id))];
-    if(false){
-      btns.push(mkBtn("AI","iconbtn",()=>enrichText(m.id)));
-    }
+      mkBtn("Open","iconbtn open",()=>openText(m.id))];
     btns.push(mkBtn("Delete","iconbtn del",()=>delText(m.id,m.title)));
     row.append(...btns);
     if(LIB_SELECTING) row.onclick=()=>libToggleOne(m.id);
@@ -9716,17 +4269,6 @@ function loadLibrary(){
     LIB_CACHE = list||[]; renderLibrary();
   });
 }
-function enrichText(tid){
-  toast("Summarising...");
-  api("/api/library/"+tid+"/enrich",{method:"POST"})
-    .then(r=>r.json().then(j=>({ok:r.ok,j})))
-    .then(({ok,j})=>{
-      if(!ok){ toast(j.error||"Could not summarise this."); return; }
-      const m = LIB_CACHE.find(x=>x.id===tid);
-      if(m){ m.title=j.title||m.title; m.summary=j.summary||""; }
-      renderLibrary(); toast("Updated.");
-    }).catch(()=>toast("That request failed."));
-}
 function mkBtn(txt,cls,fn){ const b=document.createElement("button");
   b.className=cls; b.textContent=txt; b.onclick=fn; return b; }
 function openText(tid){ api("/api/library/"+tid).then(r=>r.json())
@@ -9737,18 +4279,7 @@ function delText(tid,title){
     if(tid===ST.tid){ stop(); ST.tid=""; } loadLibrary(); toast("Deleted.");
   });
 }
-function exportText(tid){
-  const vn = (anyVoice(ST.voice)||{}).name||"";
-  toast("Exporting sentence clips, text and timing in "+vn+"...");
-  api("/api/export",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({tid, vkey:ST.vkey, meta:!!ST.aimeta})})
-    .then(r=>r.json().then(j=>({ok:r.ok,j})))
-    .then(({ok,j})=>{
-      if(!ok){ toast(j.error||"Export failed."); return; }
-      if(j.already){ toast("Already exported in "+(j.voice||vn)+"."); return; }
-      toast("Saved to MA Reader Audio"+(j.timing_source==="pcm"?" (waveform timing)":""));
-    }).catch(()=>toast("Export failed."));
-}
+
 
 function updatePasteHint(){
   { const b=$("#pasteBox");
@@ -9789,29 +4320,14 @@ let persistT=null, persistDue=null;
    So: the gate stays shut until boot has finished restoring. */
 let booted = false;
 function stateBody(){
-  return JSON.stringify({voice:ST.voice, speed:ST.speed, volume:ST.volume,
-        gap:ST.gap, lag:ST.lag, wgap:ST.wgap, loop:ST.loop, size:ST.size, autoplay:ST.autoplay,
-        focus:ST.focus, theme:ST.theme, font:ST.font,
-        lineheight:ST.lineheight, wordhl:ST.wordhl,
+  return JSON.stringify({volume:ST.volume, loop:ST.loop, size:ST.size, autoplay:ST.autoplay,
+        focus:ST.focus, theme:ST.theme, font:ST.font, lineheight:ST.lineheight, wordhl:ST.wordhl,
         rgbSent:ST.rgbSent, rgbWord:ST.rgbWord, rgbFont:ST.rgbFont, rgbText:ST.rgbText,
-        wordoffsets:ST.wordoffsets, aimeta:ST.aimeta,
-        resume:ST.resume,
-        engine:ST.engine, spAccent:ST.spAccent, spVkey:ST.spVkey||"",
-        spSet:ST.spSet||0,
-        bothEngines:!!ST.bothEngines,
-        spPicked:(Array.isArray(ST.spPicked) ? ST.spPicked : null),
-        croVoice:ST.croVoice||"lesya", engVoice:ST.engVoice||"beatrice_32",
-        lang:ST.lang||"eng",
-        langAuto:ST.langAuto||"eng",
-        fullOnPaste:!!ST.fullOnPaste,
-        hideTabs:!!ST.hideTabs, mode:ST.mode||"read", pane:ST.pane||"app",
-        voiceBar:!!ST.voiceBar,
+        resume:ST.resume, fullOnPaste:!!ST.fullOnPaste, hideTabs:!!ST.hideTabs, mode:ST.mode||"read",
         floatPaste:!!ST.floatPaste, fpX:ST.fpX, fpY:ST.fpY,
         floatFull:!!ST.floatFull, ffX:ST.ffX, ffY:ST.ffY,
         floatSwap:!!ST.floatSwap, swapIsPlay:!!ST.swapIsPlay,
-        fsX:ST.fsX, fsY:ST.fsY,
-        adbMode:!!ST.adbMode,
-        enabledLangs:ST.enabledLangs});
+        fsX:ST.fsX, fsY:ST.fsY, adbMode:!!ST.adbMode});
 }
 
 /* Send it now, whatever else was pending. */
@@ -9890,16 +4406,15 @@ function holdRepeat(btn, fn){
 }
 
 function bind(){
-  $("#readBtn").onclick = readPasted;
+  $("#pasteRead").onclick = readPasted;
   $("#clearBtn").onclick = ()=>{ $("#pasteBox").value=""; updatePasteHint(); };
   $("#pasteBox").addEventListener("input", updatePasteHint);
 
   /* Pressing the time clears the session and puts it back to zero. Nothing is
      lost by it: every text that was read is already in the Archive below. */
   { const clearIt = ()=>{ doneReset(); toast("Cleared. The text is in your Archive."); };
-    const a=$("#counter"), b=$("#offCounter");
+    const a=$("#counter");
     if(a) a.onclick = clearIt;
-    if(b) b.onclick = clearIt;
   }
 
   /* The empty box IS the paste button. A tap on it, when there is nothing in
@@ -9916,7 +4431,8 @@ function bind(){
   }
 
   $("#playBtn").onclick = togglePlay;
-  { const b=$("#nextBtn"); if(b) b.onclick = ()=>next(); }
+  { const b=$("#nextBtn"); if(b) b.onclick = next; }
+  $("#prevBtn").onclick = prev;
   /* the text is scrolled, not swiped */
   $("#loopBtn").onclick = ()=>{ ST.loop=!ST.loop; refreshToggles(); persist();
       toast("Loop "+(ST.loop?"on":"off")); };
@@ -9928,94 +4444,14 @@ function bind(){
     b.onclick = go;
     holdRepeat(b, go);
   });
-  /* the number between the minus and the plus is a button as well: tapping it
-     puts that control back where it started, so coming home from a long hold
-     is one tap rather than twenty */
-  document.querySelectorAll("[data-reset]").forEach(b=>{
-    b.onclick = ()=> resetTune(b.dataset.reset);
-  });
-
-  /* the two engine buttons at the top of Settings */
-  document.querySelectorAll("#engTabs .engtab").forEach(b=>{
-    b.onclick = ()=> setPane(b.dataset.pane);
-  });
-  /* The two head toggles. Bound once, outside the tab loop; they were inside
-     it, which set the same handler three times and left the engine toggle
-     unbound altogether. */
-  { const b=$("#dlBtn"); if(b) b.onclick = downloadOne; }
   wireFloatTogs();
-  { const lb = $("#langBtn");
-    if(lb) lb.onclick = ()=> setLang(nextLang());
-  }
-  { const eb = $("#engBtn");
-    if(eb) eb.onclick = ()=>{
-      /* WHICH ENGINE SPEAKS, which is not the same question as which pane of
-         Settings is open. Changing it leaves the pane where it was. */
-      const want = (ST.engine === "speechify") ? "edge" : "speechify";
-      setEngine(want, true);
-      renderLangBtn();
-      soundChanged(want === "speechify" ? "Speechify is speaking"
-                                        : "Edge is speaking");
-    };
-  }
-  /* the Speechify key ring. The file is handed straight to the server; the
-     browser reads no key out of it and nothing is ever echoed back. */
-  { const kf = $("#spKeyFile");
-    if(kf) kf.onchange = e=>{
-      const f = e.target.files && e.target.files[0];
-      e.target.value = "";
-      if(!f) return;
-      const fd = new FormData(); fd.append("file", f);
-      const err = $("#spKeyErr"); if(err) err.textContent = "Testing the keys\u2026";
-      api("/api/speechify/keys", {method:"POST", body: fd})
-        .then(r=>r.json()).then(d=>{
-          if(d.error){ if(err) err.textContent = d.error; return; }
-          applySpInfo(d);
-          toast(d.ready ? "Speechify ready" : "Keys saved, none answered");
-          if(d.ready && ST.engine !== "speechify") setEngine("speechify");
-        }).catch(()=>{ if(err) err.textContent = "Could not save the keys."; });
-    };
-  }
-  { const p = $("#spPrev"), n = $("#spNext");
-    if(p) p.onclick = ()=> spGoSet(ST.spSet - 1);
-    if(n) n.onclick = ()=> spGoSet(ST.spSet + 1);
-  }
-  { const rb = $("#spRefresh");
-    if(rb) rb.onclick = ()=>{
-      const err = $("#spKeyErr"); if(err) err.textContent = "Walking the ring\u2026";
-      api("/api/speechify/refresh", {method:"POST"})
-        .then(r=>r.json()).then(d=>{ applySpInfo(d);
-          const t = d.tested || {};
-          toast(d.ready ? ((t.WORKING||0) + " good, " + (t.REJECTED||0) + " dead")
-                        : "No key answered"); })
-        .catch(()=>{ if(err) err.textContent = "Could not reach Speechify."; });
-    };
-  }
-  { const fb = $("#spForget");
-    if(fb) fb.onclick = ()=>{
-      api("/api/speechify/forget", {method:"POST"})
-        .then(r=>r.json()).then(d=>{ applySpInfo(d);
-          if(ST.engine === "speechify") setEngine("edge");
-          toast("Speechify keys forgotten"); })
-        .catch(()=>{});
-    };
-  }
   $("#volRange").addEventListener("input", e=>{
     ST.volume = parseInt(e.target.value,10); applyVolume(); persist();
   });
 
-  { const b=$("#fsBtn"), o=$("#offFsBtn"), x=$("#fsOut");
+  { const b=$("#fsBtn"), x=$("#fsOut");
     if(b) b.onclick = ()=> enterFull(false);
-    if(o) o.onclick = ()=> enterFull(false);
     if(x) x.onclick = leaveFull;
-  }
-  { const b=$("#voiceBarTog");
-    if(b) b.onclick = ()=>{
-      ST.voiceBar = !ST.voiceBar;
-      refreshToggles(); renderVoices(); persist();
-      toast(ST.voiceBar ? "Voice buttons back on top"
-                        : "Voice buttons off. Choose the voice here.");
-    };
   }
   { const b=$("#chromeTog");
     if(b) b.onclick = ()=>{
@@ -10094,12 +4530,6 @@ function bind(){
     };
   });
   { const ta=$("#textAuto"); if(ta) ta.onclick = ()=>{ ST.rgbText=null; applyHiColors(); persist(); }; }
-  $("#syncRange").addEventListener("input", e=>{
-    ST.wordoffsets[ST.vkey] = parseInt(e.target.value,10);
-    applySync(); persist();
-    if(ST.wordhl && !ST.playing) highlightWordAt(ST.idx, active().currentTime);
-  });
-
   document.addEventListener("keydown", e=>{
     if(e.target.tagName==="TEXTAREA"||e.target.tagName==="INPUT") return;
     const k = e.key.toLowerCase();
@@ -10117,19 +4547,14 @@ function bind(){
     else if(k==="z"){ ST.loop=!ST.loop; refreshToggles(); persist(); }
     else if(k==="-"||k==="_"){ step("size",-1); }     // shrink text
     else if(k==="="||k==="+"){ step("size",1); }      // enlarge text
-    else if(k==="["){ step("speed",-1); }
-    else if(k==="]"){ step("speed",1); }
-    /* these two follow the right hand stepper on the player, which is now the
-       gap between words. The gap between sentences lives in Settings. */
-    else if(k===";"){ step("wgap",-1); }              // word gap, into the minus
-    else if(k==="'"){ step("wgap",1); }
-    else if(k==="0"){ jumpTo(0, ST.playing); }        // back to the first sentence
+    else if(k==="["){ window.MAV && MAV.speed(-1); }
+    else if(k==="]"){ window.MAV && MAV.speed(1); }
+    else if(k==="0"){ const on=ST.playing; window.MAV && MAV.step(-1e9); if(on) resume(); }        // back to the first sentence
     else if(k==="enter"){ toggleImmersive(false); }   // same as a centre double tap
     else if(k==="f"){ ST.focus=!ST.focus; refreshToggles(); persist(); }
     else if(k==="t"){ const i=(THEMES.indexOf(ST.theme)+1)%THEMES.length;
                       ST.theme=THEMES[i]; applyTheme(); persist(); }
     else if(k==="a"||k==="g"){ openSheet(); }
-    else if(k>="1"&&k<="4"){ setVoice(parseInt(k,10)); }
     else if(k==="h"){ doneReset(); }
   });
 }
@@ -10139,30 +4564,12 @@ function bind(){
 /* ================= v4: exclusive playback, fullscreen, player jump ========= */
 /* Only one thing may speak at a time. Starting either player silences the
    other; opening a new text stops whatever was playing before. */
-function stopOnline(){
-  try{ cancelGap(); }catch(e){}
-  ST.playing=false; try{ setPlayIcon(false); }catch(e){}
-  players.forEach(p=>{ try{ p.pause(); }catch(e){} });
-  if(rafId){ cancelAnimationFrame(rafId); rafId=null; }
-}
-function stopOffline(){
-  if(OFF.playing && ST.resume) saveOffPos();
-  try{ offCancelGap(); }catch(e){}
-  OFF.playing=false; try{ offSetPlayIcon(false); }catch(e){}
-  try{ OFF.audio.pause(); OFF.audioB.pause(); }catch(e){}
-  if(OFF.raf){ cancelAnimationFrame(OFF.raf); OFF.raf=null; }
-}
 function markSession(){
-  const has = !!(ST.sentences && ST.sentences.length) || !!OFF.man;
+  const has = !!(ST.sentences && ST.sentences.length);
   document.body.classList.toggle("hassession", has);
 }
 function jumpToPlayer(){
-  /* whichever is playing wins; else most recently loaded */
-  if(OFF.playing || (OFF.man && !ST.playing && !(ST.sentences||[]).length)){
-    if(OFF.man){ showOfflineReader(); return; }
-  }
   if((ST.sentences||[]).length){ showReader(); return; }
-  if(OFF.man){ showOfflineReader(); return; }
   toast("Nothing is loaded yet.");
 }
 /* ---------- fullscreen reading ---------- */
@@ -10203,7 +4610,7 @@ function applyEditable(){
     if(mdEdit && box.value !== ST.source) box.value = ST.source || "";
   }
   if(doc) doc.classList.toggle("mdhidden", mdEdit);
-  ["#doc", "#offDoc"].forEach(sel => {
+  ["#doc"].forEach(sel => {
     const el = $(sel); if(!el) return;
     try{
       /* Only ever the PLAIN document becomes editable in place. */
@@ -10306,9 +4713,6 @@ function leaveFull(){
   dropFull();
   setFullread(false);
   if(ST.playing){ try{ pause(); }catch(e){} }
-  if(typeof OFF === "object" && OFF && OFF.playing){
-    try{ offToggle(); }catch(e){}
-  }
 }
 /* The system can drop us out of full screen on its own: the back gesture, a
    notification, a swipe Chrome decided it liked. Treat that exactly like
@@ -10336,16 +4740,10 @@ function inCenterZone(x, y){
   const w = window.innerWidth, h = window.innerHeight;
   return x > w*0.27 && x < w*0.73 && y > h*0.30 && y < h*0.70;
 }
-function toggleImmersive(isOffline){
+function toggleImmersive(){
   const on = !isFullread();
   setFullread(on);
-  if(on){
-    if(isOffline){ if(!OFF.playing) offPlay(); }
-    else { if(!ST.playing) resume(); }
-  } else {
-    if(isOffline){ if(OFF.playing) offPause(); }
-    else { if(ST.playing) pause(); }
-  }
+  if(on) resume(); else pause();
 }
 function toggleFullread(){ toggleImmersive(false); }
 /* ---------- THE ONE GESTURE ON THE TEXT ----------
@@ -10386,7 +4784,7 @@ function wireCenterTaps(scrollSel, isOffline){
        Math.abs(e.clientY-downY) > TAP_SLOP) moved=true;
   }, true);
   sc.addEventListener("click", (e)=>{
-    const step = ()=>{ if(isOffline){ offNext(); } else { next(); } };
+    const step = next;
     /* Editing the source is typing, not reading, and a thing that is itself a
        control answers for itself. Neither is our gesture. */
     if(document.body.classList.contains("mode-edit")) return;
@@ -10411,7 +4809,6 @@ function wireCenterTaps(scrollSel, isOffline){
    Paste button, the P key from anywhere, and Read for text typed by hand. */
 function readTextNow(text){
   if(!text || !text.trim()){ toast("Nothing to read."); return; }
-  autoDetect(text);              /* a new text is the moment to ask */
   setStatus("Preparing...");
   api("/api/prepare", {method:"POST", headers:{"Content-Type":"application/json"},
        body: prepareBody(text)})
@@ -10551,16 +4948,10 @@ function placeFloatS(){
   const [x,y]=clampFloatEl(el, fx*window.innerWidth, fy*window.innerHeight);
   el.style.left=x+"px"; el.style.top=y+"px";
 }
-/* Which of the two readers is on screen. There is one floating button and
-   there are two players behind it, so every press and every icon has to ask
-   this first. */
-function floatOnOffline(){
-  const v=$("#offlineReaderView");
-  return !!(v && !v.classList.contains("hidden"));
-}
+
 /* Play and pause, for whichever reader is showing. */
 function floatPlayPress(){
-  if(floatOnOffline()) offToggle(); else togglePlay();
+  togglePlay();
 }
 /* The button wears the state it will put you in, the same way the one on the
    player bar does: a triangle while it is silent, two bars while it speaks.
@@ -10568,7 +4959,7 @@ function floatPlayPress(){
    never disagree about whether sound is coming out. */
 function syncFloatPlay(){
   const el=$("#floatS"); if(!el) return;
-  const on = floatOnOffline() ? !!OFF.playing : !!ST.playing;
+  const on = !!ST.playing;
   el.innerHTML = on ? ICON_PAUSE : ICON_PLAY;
   el.title = (on ? "Pause" : "Play") + ". Drag to move.";
 }
@@ -10662,433 +5053,10 @@ function wireFloat(){
   placeFloat();
 }
 
-/* ================= v3 helpers ================= */
-function makeOffline(){
-  const text=($("#pasteBox").value||"").trim();
-  if(!text){ toast("Paste some text first."); return; }
-  const vn=(anyVoice(ST.voice)||{}).name||"";
-  const btn=$("#saveOfflineBtn"); const old=btn.textContent;
-  btn.disabled=true; btn.textContent="Working...";
-  toast("Saving to Offline in "+vn+"...");
-  api("/api/prepare",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:(function(){ const b = prepareBody(text); MD.pending = null; return b; })()})
-    .then(r=>r.json())
-    .then(p=> api("/api/export",{method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({tid:p.id, vkey:ST.vkey, meta:!!ST.aimeta})})
-        .then(r=>r.json().then(j=>({ok:r.ok,j}))))
-    .then(({ok,j})=>{
-      btn.disabled=false; btn.textContent=old;
-      if(!ok){ toast(j.error||"Could not build offline files."); return; }
-      $("#pasteBox").value=""; if(typeof updatePasteHint==="function") updatePasteHint();
-      if(j.already){ toast("Already in Offline ("+(j.voice||vn)+")."); }
-      else { toast("Saved to Offline"+(j.timing_source==="pcm"?" (waveform timing)":"")); }
-      showOfflineList();
-    }).catch(()=>{ btn.disabled=false; btn.textContent=old;
-      toast("Could not build offline files."); });
-}
-
-function saveOffPos(){
-  if(!OFF.name) return;
-  const pos=OFF.idx||0;              /* resume by sentence, not by seconds */
-  api("/api/offline/pos",{method:"POST",headers:{"Content-Type":"application/json"},
-     body:JSON.stringify({name:OFF.name, pos})}).catch(()=>{});
-}
 
 
-/* ================= v9: offline reader (one sentence at a time) ============ */
-/* The offline player mirrors the online Read tab. Each sentence is its own
-   small mp3 clip. To read a sentence we light up the WHOLE sentence first, then
-   set the audio source to that sentence's clip and play it. When the clip ends
-   we advance to the next sentence and do the same. Because every clip stands
-   alone and starts at zero, there is no cross-file timing to drift and the
-   highlight can never jump to the end. Word highlighting, when enabled, uses
-   the clip's own word times (already relative to that clip). */
-const OFF = {
-  audio: new Audio(), audioB: new Audio(),
-  name:"", man:null, sents:[], idx:0, playing:false,
-  raf:null, lastWord:-2, spans:[], dur:0, loop:false, _lastSave:0,
-  gapTimer:null, armed:-1, handedOff:false,
-};
-OFF.audio.preload = "auto"; OFF.audioB.preload = "auto";
-/* the offline player gets the same two-element handoff as the online one, so
-   a sentence never waits on a file being opened, and a negative gap can let
-   two clips overlap */
-function offSwap(){ const t = OFF.audio; OFF.audio = OFF.audioB; OFF.audioB = t; }
-function offArmNext(){
-  const ni = OFF.idx + 1;
-  if(ni >= OFF.sents.length){ OFF.armed = -1; return; }
-  try{ OFF.audioB.pause(); }catch(e){}
-  OFF.audioB.onended = null; OFF.audioB.onerror = null;
-  OFF.audioB.src = offClipUrl(ni);
-  OFF.audioB.playbackRate = ST.speed; OFF.audioB.volume = ST.volume/100;
-  try{ OFF.audioB.load(); }catch(e){}
-  OFF.armed = ni;
-}
-function offNextReady(ni){
-  return OFF.armed === ni && OFF.audioB.readyState >= 3;
-}
-let OFF_CACHE = [];
 
-function offClipUrl(i){
-  return "/api/offline/clip/"+encodeURIComponent(OFF.name)+"/"+i+".mp3";
-}
-function offCancelGap(){ if(OFF.gapTimer){ clearTimeout(OFF.gapTimer); OFF.gapTimer=null; } }
 
-function fmtDur(s){ s=Math.max(0,Math.round(s||0)); const m=Math.floor(s/60);
-  return m+":"+String(s%60).padStart(2,"0"); }
-
-function loadOffline(){
-  OFF_SELECTING=false; OFF_SEL.clear();
-  api("/api/offline/list").then(r=>r.json()).then(list=>{
-    OFF_CACHE = list||[]; renderOffline();
-  }).catch(()=>{ $("#offList").innerHTML =
-    '<div class="empty">Could not read the audio folder.</div>'; });
-}
-let OFF_SELECTING=false; const OFF_SEL=new Set();
-function offFiltered(){
-  const q=($("#offSearch").value||"").trim().toLowerCase();
-  return !q ? OFF_CACHE : OFF_CACHE.filter(m=>
-    ((m.title||"")+" "+(m.ai_title||"")+" "+(m.summary||"")).toLowerCase().includes(q));
-}
-function renderOffline(){
-  const box = $("#offList"); box.innerHTML="";
-  box.classList.toggle("selecting", OFF_SELECTING);
-  const list = offFiltered();
-  if(!OFF_CACHE.length){
-    box.innerHTML = '<div class="empty">No exported texts yet. Open a text, then press Export to save it offline.</div>';
-    offPaintBar(); return;
-  }
-  if(!list.length){ box.innerHTML = '<div class="empty">Nothing matches that search.</div>'; offPaintBar(); return; }
-  list.forEach(m=>{
-    const row = document.createElement("div");
-    row.className = "off-row" + (m.ready?"":" pending"); row.dataset.name=m.name;
-    const when = new Date((m.created||0)*1000)
-      .toLocaleDateString(undefined,{day:"2-digit",month:"short"});
-    const sum = m.summary ? `<div class="osum"></div>` : "";
-    row.innerHTML = `<div class="ometa"><b></b>`+
-      `<small>${when} &middot; ${m.voice||""} &middot; ${fmtDur(m.duration)} &middot; ${m.count||0} sentences</small>${sum}</div>`;
-    row.querySelector("b").textContent = m.title || m.name;
-    if(m.summary) row.querySelector(".osum").textContent = m.summary;
-    row.insertBefore(mkSelbox(OFF_SEL.has(m.name)), row.firstChild);
-    if(m.ready){
-      row.append(mkBtn("Play","iconbtn open",()=>openOffline(m.name)));
-    } else {
-      const w=document.createElement("small"); w.style.color="var(--faint)";
-      w.style.marginRight="6px";
-      w.textContent = m.legacy ? "old format" : "incomplete"; row.append(w);
-    }
-    row.append(mkBtn("Delete","iconbtn del",()=>offDelOne(m.name,m.title)));
-    if(OFF_SELECTING) row.onclick=()=>offToggleOne(m.name);
-    box.appendChild(row);
-  });
-  offPaintBar();
-}
-function offPaintBar(){
-  const on=OFF_SELECTING, list=offFiltered(), selN=OFF_SEL.size;
-  const t=$("#offSelToggle"); if(t){ t.textContent=on?"Cancel":"Select"; t.classList.toggle("on",on); }
-  $("#offSelAll").classList.toggle("hidden",!on);
-  $("#offDelSel").classList.toggle("hidden",!on);
-  $("#offDelAll").classList.toggle("hidden",on);
-  const cnt=$("#offSelCount"); cnt.classList.toggle("hidden",!on);
-  $("#offDelSel").textContent="Delete ("+selN+")";
-  const allSel=list.length && list.every(m=>OFF_SEL.has(m.name));
-  $("#offSelAll").textContent=allSel?"Clear":"Select all";
-  if(on) cnt.textContent=selN+" selected";
-}
-function offToggleOne(name){ if(OFF_SEL.has(name)) OFF_SEL.delete(name); else OFF_SEL.add(name); renderOffline(); }
-function offSelectToggle(){ OFF_SELECTING=!OFF_SELECTING; if(!OFF_SELECTING) OFF_SEL.clear(); renderOffline(); }
-function offSelectAll(){
-  const list=offFiltered(); const allSel=list.length && list.every(m=>OFF_SEL.has(m.name));
-  list.forEach(m=> allSel?OFF_SEL.delete(m.name):OFF_SEL.add(m.name)); renderOffline();
-}
-function offDelOne(name,title){
-  if(!confirm('Delete "'+(title||name)+'" ?')) return;
-  api("/api/offline/delete",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({name})}).then(()=>{ loadOffline(); toast("Deleted."); })
-      .catch(()=>toast("Could not delete."));
-}
-function offDeleteSelected(){
-  const names=[...OFF_SEL]; if(!names.length){ toast("Nothing selected."); return; }
-  if(!confirm("Delete "+names.length+" export"+(names.length>1?"s":"")+"?")) return;
-  api("/api/offline/delete_bulk",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({names})}).then(r=>r.json()).then(j=>{
-    OFF_SEL.clear(); OFF_SELECTING=false; loadOffline();
-    toast("Deleted "+(j.deleted||names.length)+".");
-  }).catch(()=>toast("Could not delete."));
-}
-function offDeleteAll(){
-  const n=OFF_CACHE.length; if(!n){ toast("Nothing exported yet."); return; }
-  if(!confirm("Delete ALL "+n+" export"+(n>1?"s":"")+"? This removes their clips too.")) return;
-  api("/api/offline/delete_all",{method:"POST"}).then(r=>r.json()).then(j=>{
-    OFF_SEL.clear(); OFF_SELECTING=false; loadOffline();
-    toast("Deleted all "+(j.deleted||n)+".");
-  }).catch(()=>toast("Could not delete."));
-}
-
-function openOffline(name){
-  stopOnline(); stopOffline();
-  setOffStatus("Loading...");
-  api("/api/offline/open/"+encodeURIComponent(name))
-    .then(r=>r.json().then(j=>({ok:r.ok,j})))
-    .then(({ok,j})=>{
-      if(!ok || !j.sentences){ toast(j.error||"Could not open that text."); return; }
-      if(j.schema && j.schema.indexOf("/3")<0){
-        toast("This text was exported in the old format. Export it again."); return; }
-      OFF.name = name; OFF.man = j; OFF.sents = j.sentences||[];
-      markSession();
-      OFF.dur = j.duration || 0;
-      OFF.idx = 0; OFF.lastWord = -2;
-      $("#offTitle").textContent = j.title || name;
-      offRenderDoc();
-      OFF.audio.playbackRate = ST.speed; OFF.audio.volume = ST.volume/100;
-      offSetPlayIcon(false); OFF.playing=false;
-      showOfflineReader();
-      const startAtIdx = (i)=>{
-        OFF.idx = clampOff(i);
-        offHighlightSentence(OFF.idx, true); offUpdateCounter(); offSetSeek();
-        if(ST.autoplay){ offPlay(); } else { setOffStatus("Press play to start."); }
-      };
-      if(ST.resume){
-        api("/api/offline/pos/"+encodeURIComponent(name)).then(r=>r.json())
-          .then(pp=>{ let i=Math.round(pp.pos||0);
-            if(i>=OFF.sents.length-0.5 || i<0) i=0; startAtIdx(i); })
-          .catch(()=>startAtIdx(0));
-      } else { startAtIdx(0); }
-    }).catch(()=>toast("Could not open that text."));
-}
-function clampOff(i){ return Math.max(0, Math.min(i, OFF.sents.length-1)); }
-function offSetSeek(){
-  const seek=$("#offSeek"); if(!seek) return;
-  const n=Math.max(1, OFF.sents.length-1);
-  if(!seek.matches(":active")) seek.value=Math.round(OFF.idx/n*1000);
-}
-
-function offRenderDoc(){
-  const doc = $("#offDoc"); doc.innerHTML=""; OFF.spans=[];
-  OFF.sents.forEach((s,i)=>{
-    const sent = document.createElement("span");
-    sent.className="sent"; sent.dataset.i=i;
-    const text = s.text||""; const words = s.words||[];
-    const wspans=[]; let p=0;
-    words.forEach(w=>{
-      const a=w.s|0, b=w.e|0;
-      if(a>p) sent.appendChild(document.createTextNode(text.slice(p,a)));
-      const ws=document.createElement("span"); ws.className="w";
-      ws.textContent=text.slice(a,b); sent.appendChild(ws);
-      wspans.push({el:ws, t:w.t, d:(w.d!=null?w.d:w.t)}); p=b;
-    });
-    if(p<text.length) sent.appendChild(document.createTextNode(text.slice(p)));
-    sent.appendChild(document.createTextNode(" "));
-    sent.onclick = ()=> offJump(i, OFF.playing);
-    doc.appendChild(sent);
-    OFF.spans.push(wspans);
-  });
-}
-function offSentEl(i){ return $(`#offDoc .sent[data-i="${i}"]`); }
-
-function offHighlightSentence(i, paused){
-  document.querySelectorAll("#offDoc .sent.active, #offDoc .sent.paused")
-    .forEach(e=>e.classList.remove("active","paused"));
-  const el=offSentEl(i); if(!el) return;
-  el.classList.add(paused?"paused":"active");
-  sentenceToTop(el, "#offReaderScroll");
-}
-function offClearWords(i){
-  const sp=OFF.spans[i]; if(sp) sp.forEach(o=>o.el.classList.remove("now"));
-  OFF.lastWord=-2;
-}
-function offHighlightWord(i, t){
-  const spans=OFF.spans[i]; if(!spans||!spans.length) return;
-  let lo=0, hi=spans.length-1, k=-1;
-  while(lo<=hi){ const m=(lo+hi)>>1;
-    if(spans[m].t<=t){ k=m; lo=m+1; } else hi=m-1; }
-  if(k===spans.length-1 && spans[k].d!=null && t>spans[k].d+0.12) k=-1;
-  const key=i*100000+k;
-  if(key===OFF.lastWord) return; OFF.lastWord=key;
-  spans.forEach((o,wi)=>o.el.classList.toggle("now", wi===k));
-  if(k>=0) keepWordVisible(spans[k].el, "#offReaderScroll");
-}
-/* v11: the offline player gets the same drift-corrected clock as the online
-   reader (its own instance, so the two never fight), plus the per-voice sync
-   nudge from Settings, applied via the voice stored in the manifest. Together
-   with the server-side waveform timing this is what keeps the red word glued
-   to the speech. */
-const OFFCLK = { pred:0, lastWall:0, lastObs:-1, ready:false };
-function offClockReset(t){
-  OFFCLK.pred = t||0;
-  OFFCLK.lastWall = (performance.now?performance.now():Date.now());
-  OFFCLK.lastObs = -1; OFFCLK.ready = true;
-}
-function offClockSample(observed, rate, playing){
-  const now = (performance.now?performance.now():Date.now());
-  if(!OFFCLK.ready){ offClockReset(observed); return OFFCLK.pred; }
-  const dt = (now - OFFCLK.lastWall)/1000; OFFCLK.lastWall = now;
-  if(playing) OFFCLK.pred += dt * (rate||1);
-  if(observed !== OFFCLK.lastObs){
-    OFFCLK.lastObs = observed;
-    const err = observed - OFFCLK.pred;
-    if(Math.abs(err) > 0.35) OFFCLK.pred = observed;
-    else OFFCLK.pred += err * 0.5;
-  }
-  if(OFFCLK.pred < 0) OFFCLK.pred = 0;
-  return OFFCLK.pred;
-}
-/* the offline map rides in the manifest, written at export time. A book
-   exported before v26 has none, so word gap simply does nothing there until
-   it is exported again; it never guesses. */
-function offSil(i){
-  const s = OFF.man && OFF.man.sentences && OFF.man.sentences[i];
-  return (s && s.sil) || null;
-}
-function offCurOffsetSec(){
-  const vk = (OFF.man && OFF.man.vkey) || ST.vkey;
-  return (ST.wordoffsets[vk]||0)/1000;
-}
-/* word highlight loop: drives the red word inside the CURRENT clip only, using
-   the smoothed clip clock. Sentence-level highlight is already lit by
-   offPlaySentence, so this is purely cosmetic and never advances sentences. */
-function offFollow(){
-  OFF.raf=null; if(!OFF.playing) return;
-  const owf = wordGap(OWG, OFF.audio, offSil(OFF.idx), ()=>OFF.playing);
-  if(ST.wordhl){
-    const t = offClockSample(OFF.audio.currentTime||0, ST.speed*owf, owf!==0);
-    offHighlightWord(OFF.idx, t + WORD_LEAD + offCurOffsetSec());
-  }
-  const dur = OFF.audio.duration;
-  if(!OFF.handedOff && ST.gap <= 0 && dur && isFinite(dur)){
-    const ni = OFF.idx + 1;
-    const cross = dur + Math.min(ST.gap, -HANDOFF_LEAD);
-    if(ni < OFF.sents.length && OFF.audio.currentTime >= cross && offNextReady(ni)){
-      try{ OFF.audio.playbackRate = ST.speed; }catch(e){}
-      OFF.handedOff = true; offPlaySentence(ni, true); return;
-    }
-  }
-  OFF.raf=requestAnimationFrame(offFollow);
-}
-function offUpdateCounter(){
-  { const el=$("#offCounter"), n=OFF.sents.length;
-    if(el){
-      /* offline clips are already on disk but their lengths are not read
-         until played, so this is the plain estimate */
-      let sec=0; const sp=Math.max(0.25, ST.speed||1);
-      for(let i=OFF.idx; i<n; i++) sec += ((OFF.sents[i]||"").length/14.5)/sp;
-      sec += Math.max(0, n-OFF.idx-1)*(ST.gap||0);
-      el.innerHTML = (n?(OFF.idx+1):0) + " / " + n +
-                     "<b>" + (n? fmtTime(Math.max(0,sec)) : "0:00") + "</b>";
-    } }
-}
-function offSetPlayIcon(on){ $("#offPlay").innerHTML = on ? ICON_PAUSE : ICON_PLAY;
-  audioState(on); syncFloatPlay(); }
-function setOffStatus(s){ $("#offStatus").textContent=s||""; }
-
-/* Light up the whole sentence FIRST, then load and play its clip. */
-function offPlaySentence(i, viaHandoff){
-  OFF.atEnd = false;
-  offCancelGap(); wgReset(OWG);
-  OFF.idx = clampOff(i);
-  offClearWords(OFF.idx);
-  offHighlightSentence(OFF.idx, false);       /* highlight before any audio */
-  offUpdateCounter(); offSetSeek();
-  if(ST.resume) saveOffPos();
-  if(OFF.armed === OFF.idx){
-    offSwap();                                /* already decoded and waiting */
-    OFF.audioB.onended = null;
-  } else {
-    try{ OFF.audio.pause(); }catch(e){}
-    OFF.audio.src = offClipUrl(OFF.idx);
-  }
-  OFF.armed = -1; OFF.handedOff = false;
-  if(!viaHandoff){ try{ OFF.audioB.pause(); }catch(e){} }
-  try{ OFF.audio.currentTime = 0; }catch(e){}
-  OFF.audio.playbackRate = ST.speed; OFF.audio.volume = ST.volume/100;
-  OFF.audio.onerror = ()=> setOffStatus("Could not load sentence "+(OFF.idx+1)+".");
-  OFF.audio.onended = offEnded;
-  offClockReset(0);                              /* fresh clip: clock from zero */
-  const p = OFF.audio.play(); if(p&&p.catch) p.catch(()=>{});
-  offArmNext();
-  if(!OFF.raf) OFF.raf=requestAnimationFrame(offFollow);
-}
-function offEnded(){
-  if(!OFF.playing || OFF.handedOff) return;
-  offClearWords(OFF.idx);
-  const ni = OFF.idx + 1;
-  if(ni < OFF.sents.length){
-    if(ST.gap > 0){
-      offHighlightSentence(OFF.idx, true);
-      OFF.gapTimer = setTimeout(()=>{ OFF.gapTimer=null;
-        if(OFF.playing) offPlaySentence(ni); }, ST.gap*1000);
-    } else { offPlaySentence(ni); }
-    return;
-  }
-  if(ST.loop){ offPlaySentence(0); return; }
-  OFF.atEnd = true;
-  OFF.playing=false; offSetPlayIcon(false);
-  offHighlightSentence(OFF.idx,true); offSetSeek();
-  if(ST.resume) saveOffPos(); setOffStatus("Finished.");
-}
-function offPlay(){
-  if(!OFF.man) return;
-  stopOnline();
-  if(OFF.atEnd){ OFF.atEnd = false; offPlaySentence(0); return; }
-  OFF.playing=true; offSetPlayIcon(true); setOffStatus("");
-  /* resume the same clip if we paused mid-sentence, else start it fresh */
-  if(OFF.audio.src && OFF.audio.currentTime>0 && !OFF.audio.ended){
-    OFF.audio.playbackRate=ST.speed; OFF.audio.volume=ST.volume/100;
-    offHighlightSentence(OFF.idx,false);
-    offClockReset(OFF.audio.currentTime||0);     /* resume from where we paused */
-    OFF.audio.onended = offEnded;
-    const p=OFF.audio.play(); if(p&&p.catch) p.catch(()=>{});
-    offArmNext();
-    if(!OFF.raf) OFF.raf=requestAnimationFrame(offFollow);
-  } else {
-    offPlaySentence(OFF.idx);
-  }
-}
-function offPause(){
-  offCancelGap();
-  OFF.playing=false; offSetPlayIcon(false);
-  try{ OFF.audio.pause(); }catch(e){}
-  if(ST.resume) saveOffPos();
-  offHighlightSentence(OFF.idx,true); setOffStatus("Paused.");
-}
-function offToggle(){ if(OFF.playing) offPause(); else offPlay(); }
-function offStop(){
-  offCancelGap();
-  OFF.playing=false; offSetPlayIcon(false);
-  try{ OFF.audio.pause(); OFF.audio.removeAttribute("src"); OFF.audio.load();
-       OFF.audioB.pause(); OFF.audioB.removeAttribute("src"); OFF.audioB.load();
-  }catch(e){}
-  OFF.armed=-1; OFF.handedOff=false;
-  OFF.idx=0; offClearWords(0); offHighlightSentence(0,true);
-  offSetSeek(); offUpdateCounter(); setOffStatus("Stopped.");
-}
-function offJump(i, play){
-  offCancelGap();
-  i=clampOff(i);
-  offClearWords(OFF.idx); OFF.idx=i;
-  OFF.armed=-1; OFF.handedOff=false;
-  try{ OFF.audio.pause(); OFF.audio.removeAttribute("src"); OFF.audio.load();
-       OFF.audioB.pause(); OFF.audioB.removeAttribute("src"); OFF.audioB.load();
-  }catch(e){}
-  offHighlightSentence(i, !play); offUpdateCounter(); offSetSeek();
-  if(ST.resume) saveOffPos();
-  if(play){ offPlay(); }
-}
-function offPrev(){ offJump(OFF.idx-1, OFF.playing); }
-function offNext(){ offJump(OFF.idx+1, OFF.playing); }
-function offBack(){
-  if(ST.resume) saveOffPos();
-  offCancelGap();
-  OFF.playing=false; try{ OFF.audio.pause(); OFF.audioB.pause(); }catch(e){}
-  if(OFF.raf){ cancelAnimationFrame(OFF.raf); OFF.raf=null; }
-  OFF.armed=-1; OFF.handedOff=false;
-  OFF.audio.removeAttribute("src"); OFF.audio.load();
-  OFF.audioB.removeAttribute("src"); OFF.audioB.load();
-  OFF.man=null; OFF.sents=[]; OFF.spans=[]; $("#offDoc").innerHTML="";
-  markSession();
-  showOfflineList();
-}
 
 function bindV2(){
   document.querySelectorAll("#tabs .tab").forEach(t=>{
@@ -11097,36 +5065,19 @@ function bindV2(){
   $("#gearCorner").onclick=openSheet;
   $("#pasteTab").onclick=()=>{ showHome(); pasteFromClipboard(); };
   wireCenterTaps("#readerScroll", false);
-  wireCenterTaps("#offReaderScroll", true);
   /* One handler for both reading views and for the trackpad. It finds its own
      scroller from the target, so a third reading surface would be covered by
      the day it exists, without a line here. */
   wirePinch();
   $("#libSearch").addEventListener("input", renderLibrary);
-  $("#offSearch").addEventListener("input", renderOffline);
 
   $("#libSelToggle").onclick=libSelectToggle;
   $("#libSelAll").onclick=libSelectAll;
   $("#libDelSel").onclick=libDeleteSelected;
   $("#libDelAll").onclick=libDeleteAll;
-  $("#offSelToggle").onclick=offSelectToggle;
-  $("#offSelAll").onclick=offSelectAll;
-  $("#offDelSel").onclick=offDeleteSelected;
-  $("#offDelAll").onclick=offDeleteAll;
 
-  $("#offPlay").onclick=offToggle;
-  { const b=$("#offNextBtn"); if(b) b.onclick = ()=>offNext(); }
-  $("#saveOfflineBtn").onclick=makeOffline;
   const rt=$("#resumeTog"); if(rt) rt.onclick=()=>{ ST.resume=!ST.resume;
     refreshToggles(); persist(); };
-  $("#offSeek").addEventListener("input", e=>{
-    const n=Math.max(1, OFF.sents.length-1);
-    const i=clampOff(Math.round((e.target.value/1000)*n));
-    if(i!==OFF.idx) offJump(i, OFF.playing);
-  });
-
-  const la=$("#langAll"); if(la) la.onclick=()=>setAllLangs(true);
-  const ln=$("#langNone"); if(ln) ln.onclick=()=>setAllLangs(false);
 }
 
 function boot(){
@@ -11136,52 +5087,16 @@ function boot(){
   const _v = $("#appVer"), _vt = $("#appVerTop");
   if(_v && _vt) _vt.textContent = _v.textContent;
   Promise.all([
-    api("/api/voices").then(r=>r.json()),
     api("/api/state").then(r=>r.json()),
-    api("/api/langs").then(r=>r.json()).catch(()=>({langs:[],default:["en","hr"]})),
-    /* Raced against a clock. This one asks Speechify for its catalogue and
-       can be slow or hang on a poor connection, and the settings behind it
-       must not wait: better to start with no Speechify voices, which the
-       Settings sheet can refresh, than to sit on defaults. */
-    Promise.race([
-      api("/api/speechify/status").then(r=>r.json()).catch(()=>null),
-      new Promise(r=>setTimeout(()=>r(null), 4000))
-    ]),
     api("/api/browser").then(r=>r.json()).catch(()=>({mode:"chrome"})),
-  ]).then(([voices, st, lc, sp, br])=>{
+  ]).then(([st, br])=>{
     ST.browser = (br && br.mode) || "chrome";
-    ST.voices = voices;
-    ST.langs = (lc && lc.langs) || [];
-    // validate saved languages against the catalogue, keep catalogue order.
-    // an explicit empty list is honoured (zero languages); only a missing or
-    // malformed value falls back to the default pair.
-    if(Array.isArray(st.enabledLangs)){
-      ST.enabledLangs = ST.langs.map(l=>l.key).filter(k=>st.enabledLangs.includes(k));
-    } else {
-      const def = (lc && lc.default) || ["en","hr"];
-      ST.enabledLangs = ST.langs.map(l=>l.key).filter(k=>def.includes(k));
-    }
-    /* the Speechify half, before a voice is chosen, so a remembered
-       Speechify voice is actually there to be found */
-    ST.engine  = (st.engine === "speechify") ? "speechify" : "edge";
-    ST.spAccent = (st.spAccent === "us") ? "us" : "uk";
-    ST.spVkey  = st.spVkey || "";
-    ST.spSet   = Math.max(0, st.spSet | 0);
-
-    ST.bothEngines = !!st.bothEngines;
-    ST.spPicked = Array.isArray(st.spPicked) ? st.spPicked.slice() : null;
-    ST.croVoice = st.croVoice || "lesya";
-    ST.engVoice = st.engVoice || "beatrice_32";
-    ST.lang = (st.lang === "hr" || st.lang === "auto") ? st.lang : "eng";
-    ST.langAuto = (st.langAuto === "hr") ? "hr" : "eng";
     ST.fullOnPaste = (st.fullOnPaste === undefined) ? true : !!st.fullOnPaste;
     ST.hideTabs = !!st.hideTabs;
-    ST.pane = (st.pane === "edge" || st.pane === "speechify") ? st.pane : "app";
     /* EDIT is never restored: coming back into a text editor you did not ask
        for is a surprise, and an unsaved edit from a previous session is not
        something to pretend to remember. */
     ST.mode = (st.mode === "text") ? "text" : "read";
-    ST.voiceBar = (st.voiceBar === undefined) ? true : !!st.voiceBar;
     ST.floatPaste = (st.floatPaste === undefined) ? true : !!st.floatPaste;
     ST.floatFull = (st.floatFull !== false);
     if(typeof st.ffX === "number") ST.ffX = st.ffX;
@@ -11207,39 +5122,7 @@ function boot(){
     if(typeof st.fsY === "number") ST.fsY = st.fsY;
     if(typeof st.fpX === "number") ST.fpX = st.fpX;
     if(typeof st.fpY === "number") ST.fpY = st.fpY;
-    if(sp){ ST.spInfo = sp; ST.spVoices = sp.voices || [];
-            if(sp.perSet) ST.spPerSet = sp.perSet;
-            if(sp.accent) ST.spAccent = sp.accent; }
-    spClampSet();
-    /* Only when it has NEVER been chosen. An empty array is a choice and is
-       honoured: no Speechify voices on top, and they stay off. */
-    if(ST.spPicked === null && (ST.spVoices||[]).length){
-      ST.spPicked = ST.spVoices.slice(0, ST.spPerSet || 4).map(v=>v.vkey);
-    }
-    /* a saved Speechify engine with no voices behind it (no key yet, or no
-       network) quietly falls back to Edge rather than showing an empty strip */
-    if(ST.engine === "speechify" && !(ST.spVoices||[]).length) ST.engine = "edge";
-
-    let v = anyVoice(st.voice||1);
-    if(ST.engine === "speechify"){
-      v = (ST.spVkey && ST.spVoices.find(x=>x.vkey===ST.spVkey))
-          || ST.spVoices.find(x=>x.id===(st.voice||0)) || ST.spVoices[0];
-      /* open on the page the remembered voice actually lives on, or it would
-         not be among the four at the top and could not be seen at all */
-      if(v){
-        const at = ST.spVoices.indexOf(v);
-        if(at >= 0) ST.spSet = Math.floor(at / (ST.spPerSet || 4));
-      }
-    }
-    if(!v) v = voices[0];
-    ST.vkey = v.vkey; ST.voice = v.id;
-    if(v.engine === "speechify") ST.spVkey = v.vkey;
-    ST.speed = st.speed||1.0; ST.volume = st.volume??100;
-    ST.gap = Math.max(GAP_MIN, Math.min(GAP_MAX,
-               (typeof st.gap === "number") ? st.gap : 0.0));
-    ST.lag = Math.max(LAG_MIN, Math.min(LAG_MAX,
-               (typeof st.lag === "number") ? st.lag : 0.0));
-    ST.speed = Math.max(SPEED_MIN, Math.min(SPEED_MAX, ST.speed));
+    ST.volume = st.volume??100;
     ST.loop = !!st.loop;
     ST.size = sizeOf(st.size, 13); ST.autoplay = (st.autoplay!==false); ST.focus = !!st.focus;
     ST.theme = THEMES.includes(st.theme) ? st.theme : "night";
@@ -11251,26 +5134,15 @@ function boot(){
     ST.rgbWord = okRgb(st.rgbWord, [226,59,78]);
     ST.rgbFont = okRgb(st.rgbFont, [255,255,255]);
     ST.rgbText = (Array.isArray(st.rgbText) && st.rgbText.length===3) ? st.rgbText.map(clamp255) : null;
-    ST.wordoffsets = (st.wordoffsets && typeof st.wordoffsets==="object")
-        ? st.wordoffsets : {};
-    // if the remembered voice belongs to a language that is not enabled,
-    // fall back to the first voice of the first enabled language
-    const _vis = topSp().concat(topEdge());
-    if(!_vis.some(x=>x.id===ST.voice)){
-      const first = _vis[0];
-      if(first){ ST.voice = first.id; ST.vkey = first.vkey; }
-    }
-    applyEngineCards(); renderSpAccents(); renderSpGrid(); renderSpKeys();
-    renderEdgeGrid(); renderSpKeyList(); renderSpDead(); loadCroVoices();
-    renderGroq(); wireGroq(); renderKeyList(); wireKeys();
     mediaSetup(); wireFloat(); wireFloatF(); wireFloatS(); wireFsWatch(); wirePersistFlush();
-    renderVoices(); renderLangList();
-    applySpeed(); applyVolume(); applyGap(); applyLag(); applyWgap(); applySize();
-    applyFont(); applySpacing(); applyTheme(); applyWordHl(); applyHiColors(); applySync();
-    ST.aimeta = !!st.aimeta; ST.resume = (st.resume!==false);
+    applyVolume(); applySize();
+    applyFont(); applySpacing(); applyTheme(); applyWordHl(); applyHiColors();
+    ST.resume = (st.resume!==false);
     /* Everything is restored. From here it is safe to write. */
     booted = true;
     bindV2(); refreshToggles(); setMode(ST.mode); showHome();
+    const go = ()=> MAVstart(voicePage).then(applyVolume);
+    if(window.MAVstart) go(); else addEventListener("mav-ready", go, {once:true});
     /* Deliberately nothing about full screen here. The app always opens in
        the normal view, whatever the setting says. Full screen belongs to the
        act of pasting, which is a gesture, which is also the only thing the
@@ -11280,6 +5152,7 @@ function boot(){
 }
 boot();
 </script>
+<script type="module" src="/static/ma_voice.js"></script>
 </body>
 </html>
 HTMLEOF
@@ -11288,6 +5161,1717 @@ HTMLEOF
 # build step and no CDN: the phone is often offline and this is a local
 # server. If this file were missing the page would simply find no parser
 # and treat every text as plain, which is what every version before did.
+# reading aloud: the Ebook Reader (Mantra) engine, copied unchanged into static/engine (tests/engine_test.py compares), and its host
+mkdir -p "$APPDIR/static/engine"
+cat > "$APPDIR/voice_host.py" << 'MAV_VOICE_HOST_EOF'
+"""voice_host.py: the Mac side of the Ebook Reader's speech engine, for a page in a browser.
+
+static/engine/speech.js is the Ebook Reader (Mantra)'s own file, unchanged. In that app Swift answers its messages
+(app/Speech.swift); here this file does, message for message, with the same two sources and nothing else:
+  live         Speechify, simba-3.2, Edmund or Beatrice (liveVoice), keys read from the key file, the next key when one is at its limit
+  local, edge  the Voice Engine of this Mac, http://127.0.0.1:8837 POST /say (the one voice API; no engine lives here)
+Each sentence is kept as mp3 + word marks, so nothing is made twice. A key is never logged and never sent to the page.
+"""
+import base64, hashlib, json, os, re, shutil, subprocess, threading, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as NotYet
+
+SPEECHIFY = "https://api.sws.speechify.com/v1/audio/speech"
+MODEL = "simba-3.2"
+LIVE = [{"id": "edmund_32", "name": "Edmund"}, {"id": "beatrice_32", "name": "Beatrice"}]    # LIVE's voice, a setting of this host
+ENGINE = os.environ.get("MANTRA_VOICE_URL", "http://127.0.0.1:8837")
+ALL_SPENT = "Every Speechify key is at its limit."
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(HOME, "Library", "Caches", "maread-web", "speech")
+PREFS = os.path.join(HOME, ".maread-web", "voice_prefs.json")
+KEY_FILE = os.path.join(HOME, ".maread-web", "speechify_api.txt")      # until he chooses another
+
+_lock = threading.Lock()
+_keys, _spent, _from = [], set(), None
+_pool, _jobs = ThreadPoolExecutor(16), {}
+
+
+def _http(url, body=None, headers=None, timeout=300):
+    """(status, bytes); status 0 = nobody answered."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception:
+        return 0, b""
+
+
+def _json(raw):
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+# ---------- what is remembered ----------
+def _saved():
+    try:
+        with open(PREFS, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save(**kw):
+    with _lock:
+        d = dict(_saved(), **kw)
+        tmp = PREFS + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, PREFS)
+
+
+def live_voice():
+    v = _saved().get("liveVoice")
+    return v if v in [x["id"] for x in LIVE] else LIVE[0]["id"]
+
+
+# ---------- the keys ----------
+def key_file():
+    return _saved().get("keyFile") or KEY_FILE
+
+
+def _load_keys():                               # call with _lock held
+    global _keys, _spent, _from
+    path = key_file()
+    try:
+        mark = (path, os.path.getmtime(path))
+    except OSError:
+        mark = (path, 0)
+    if mark == _from:
+        return
+    _from, _spent = mark, set()
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            _keys = list(dict.fromkeys(re.findall(r"\bsk_[A-Za-z0-9_-]{40,}", f.read())))
+    except OSError:
+        _keys = []
+
+
+def key_status():
+    with _lock:
+        _load_keys()
+        left = [i for i in range(len(_keys)) if i not in _spent]
+        use = left[0] if left else max(0, len(_keys) - 1)
+        return {"file": os.path.basename(key_file()) if _keys else "", "path": key_file(), "count": len(_keys),
+                "left": len(left), "inUse": use + 1 if _keys else 0, "last4": _keys[use][-4:] if _keys else ""}
+
+
+def choose_key_file():
+    """The Mac's own Open panel (as in the app). Cancelled: nothing changes."""
+    r = subprocess.run(["osascript", "-e", 'POSIX path of (choose file with prompt "Choose the Speechify key file")'],
+                       capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip():
+        _save(keyFile=r.stdout.strip())
+    return key_status()
+
+
+# ---------- the voices ----------
+def _speechify(text, voice):
+    while True:
+        with _lock:
+            _load_keys()
+            i = next((k for k in range(len(_keys)) if k not in _spent), None)
+            if i is None:
+                return None, (ALL_SPENT if _keys else "No Speechify key found.")
+            key = _keys[i]
+        code, raw = _http(SPEECHIFY, {"input": text, "voice_id": voice, "model": MODEL, "audio_format": "mp3"},
+                          {"Authorization": "Bearer " + key}, 120)
+        if code in (401, 402, 403, 429):
+            with _lock:
+                _spent.add(i)
+            continue
+        j = _json(raw)
+        audio = base64.b64decode(j.get("audio_data") or "") if code == 200 else b""
+        if not audio:
+            return None, "Speechify answered %d." % code if code else "Speechify cannot be reached."
+        return (audio, flat_marks(j.get("speech_marks"), len(text))), None
+
+
+def flat_marks(marks, n):
+    """Speechify's nested marks to [{s, e, t}]: character offsets, start in seconds (Speech.swift flatMarks)."""
+    flat = []
+
+    def walk(x):
+        if isinstance(x, list):
+            for y in x:
+                walk(y)
+        elif isinstance(x, dict):
+            kids = x.get("chunks") or x.get("nestedChunks")
+            if kids:
+                walk(kids)
+            elif "start_time" in x or "startTime" in x:
+                flat.append(x)
+    walk(marks)
+    out = []
+    for o in flat:
+        s, t = o.get("start", o.get("startOffset")), o.get("start_time", o.get("startTime"))
+        if s is None or t is None:
+            continue
+        s = max(0, min(n, s))
+        e = max(s, min(n, o.get("end", o.get("endOffset", s))))
+        if e > s:
+            out.append({"s": s, "e": e, "t": t / 1000})
+    return sorted(out, key=lambda m: (m["t"], m["s"]))
+
+
+def _say(body):
+    code, raw = _http(ENGINE + "/say", body)
+    j = _json(raw)
+    if code == 400 and j.get("error"):
+        return None, j["error"]
+    audio = _http(ENGINE + j["url"], timeout=60)[1] if code == 200 and j.get("url") else b""
+    if not audio:
+        return None, ("The Voice Engine answered %d." % code if code else
+                      "The Voice Engine is not running (127.0.0.1:8837).")
+    return (audio, [{"s": t["s"], "e": t["e"], "t": t["t"]} for t in j.get("tokens") or []
+                    if all(k in t for k in "set")]), None
+
+
+def _make(text, engine, voice, model):
+    if engine == "live":
+        return _speechify(text, voice)
+    if engine == "edge":
+        got, err = _say(dict({"text": text, "engine": "edge"}, **({"voice": voice} if voice else {})))
+        return got, ("EDGE: " + err if err and "not running" not in err else err)
+    return _say(dict({"text": text, "engine": "clone", "model": model, "exact": True}, **({"voice": voice} if voice else {})))
+
+
+def _h(s, n):
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:n]
+
+
+def sentence(m):
+    text, engine = m.get("text") or "", m.get("engine") or "live"
+    voice, model = m.get("voice") or "", m.get("model") or "pocket"
+    if engine == "live":
+        voice = live_voice()
+    if not text.strip():
+        return {"ok": False, "error": "empty sentence"}
+    who = {"live": "live|%s|%s" % (voice, MODEL), "edge": "edge2|" + voice}.get(engine, "local2|%s|%s" % (voice, model))
+    rel = _h(m.get("book") or "book", 16) + "/" + _h(who + "\n" + text, 24)
+    base, url = os.path.join(CACHE, rel), "/api/voice/clip/" + rel + ".mp3"
+    if os.path.exists(base + ".mp3") and os.path.exists(base + ".json"):
+        with open(base + ".json", encoding="utf-8") as f:
+            return {"ok": True, "file": url, "marks": json.load(f), "cached": True}
+    got, err = _make(text, engine, voice, model)
+    if not got:
+        return {"ok": False, "error": err or "no audio", "allSpent": err == ALL_SPENT}
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    tag = ".%d.part" % threading.get_ident()
+    for ext, data in ((".json", json.dumps(got[1]).encode("utf-8")), (".mp3", got[0])):
+        with open(base + ext + tag, "wb") as f:
+            f.write(data)
+        os.replace(base + ext + tag, base + ext)
+    return {"ok": True, "file": url, "marks": got[1], "cached": False}
+
+
+def sentence_soon(m):
+    """A sentence can take seconds, and a browser holds six connections to one address: held open, they would stop his
+    texts from opening and his place from being saved. So the answer is {"pending"} until the clip is ready; the page
+    (engine_host.js) asks again. The same sentence asked twice is made once."""
+    k = json.dumps(m, sort_keys=True)
+    with _lock:
+        job = _jobs.get(k) or _jobs.setdefault(k, _pool.submit(sentence, m))
+    try:
+        r = job.result(timeout=0.2)
+    except NotYet:
+        return {"pending": True}
+    except Exception as e:
+        r = {"ok": False, "error": "The voice failed: %s" % type(e).__name__}
+    with _lock:
+        _jobs.pop(k, None)
+    return r
+
+
+def status():
+    code, raw = _http(ENGINE + "/voices", timeout=2)
+    j = _json(raw)
+    s = {"keys": key_status(), "cache": CACHE,
+         "cacheBytes": sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(CACHE) for f in fs),
+         "engine": {"up": code == 200, "voices": [v["name"] for v in j.get("voices") or [] if v.get("name")],
+                    "current": (j.get("current") or {}).get("voice") or ""}}
+    code, raw = _http(ENGINE + "/edge/voices", timeout=6)
+    j = _json(raw)
+    s["edge"] = {"up": code == 200, "version": j.get("version") or "", "repair": j.get("repair") or "",
+                 "voices": [{"name": v["name"], "label": v.get("label") or v["name"], "lang": v.get("lang") or ""}
+                            for v in j.get("voices") or [] if v.get("name")]}
+    return s
+
+
+def answer(m):
+    """One message of speech.js, one reply: the switch of Speech.swift."""
+    t = m.get("type")
+    if t == "sentence":
+        return sentence_soon(m)
+    if t == "getPrefs":
+        return {"prefs": _saved().get("prefs") or {}}
+    if t == "setPrefs":
+        if isinstance(m.get("prefs"), dict):
+            _save(prefs=m["prefs"])
+        return {}
+    if t == "status":
+        return status()
+    if t == "liveVoice":                        # Ma Reader's own question, not the engine's
+        if m.get("id") in [x["id"] for x in LIVE]:
+            _save(liveVoice=m["id"])
+        return {"voice": live_voice(), "voices": LIVE}
+    if t == "chooseKeyFile":
+        return choose_key_file()
+    if t == "clearCache":
+        shutil.rmtree(CACHE, ignore_errors=True)
+        return status()
+    if t == "showCache":
+        os.makedirs(CACHE, exist_ok=True)
+        subprocess.Popen(["open", CACHE])
+        return {}
+    return None
+
+
+def mount(app):
+    from flask import abort, jsonify, request, send_from_directory
+
+    @app.route("/api/voice", methods=["POST"])
+    def api_voice():
+        r = answer(request.get_json(force=True, silent=True) or {})
+        return jsonify(r) if r is not None else (jsonify({"error": "unknown message"}), 400)
+
+    @app.route("/api/voice/clip/<book>/<name>.mp3")
+    def api_voice_clip(book, name):
+        if not re.fullmatch(r"[0-9a-f]{16}", book) or not re.fullmatch(r"[0-9a-f]{24}", name):
+            abort(404)
+        return send_from_directory(os.path.join(CACHE, book), name + ".mp3", mimetype="audio/mpeg",
+                                   conditional=True, max_age=31536000)
+MAV_VOICE_HOST_EOF
+cat > "$APPDIR/static/engine_host.js" << 'MAV_ENGINE_HOST_EOF'
+// engine_host.js: what the Ebook Reader app gives its page (window.webkit.messageHandlers), given here by a browser.
+// 'speech' goes to voice_host.py (POST /api/voice); 'audio' is one <audio> element that ticks as app/Audio.swift does.
+const el = new Audio()
+el.id = 'mantraVoice'; el.preload = 'auto'
+document.body.append(el)
+export const player = el
+const tick = ended => window.__mantraAudio?.tick(el.currentTime, 0, !el.paused && !ended, ended)
+setInterval(() => { if (!el.paused) tick(false) }, 33)
+el.addEventListener('ended', () => tick(true))
+const play = async () => { try { await el.play(); return { ok: true } } catch (e) { return e.name === 'AbortError' ? { ok: true } : { ok: false, error: e.message } } }
+const post = f => ({ postMessage: f })
+const once = m => fetch('/api/voice', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(m) })
+  .then(r => r.json()).catch(() => ({ ok: false, error: 'Ma Reader is not running.' }))
+export async function ask(m) {
+  let r
+  while ((r = await once(m)).pending) await new Promise(f => setTimeout(f, 150))     // not ready: asked again, no connection held
+  return r
+}
+const handlers = {
+  speech: post(ask),
+  audio: post(async m => {
+    if (m.type === 'play') { el.src = m.file; el.defaultPlaybackRate = el.playbackRate = m.rate; return play() }
+    if (m.type === 'resume') return play()
+    if (m.type === 'rate') el.defaultPlaybackRate = el.playbackRate = m.rate
+    if (m.type === 'pause') el.pause()
+    if (m.type === 'stop') { el.pause(); el.removeAttribute('src') }
+  }),
+}
+Object.defineProperty(window, 'webkit', { value: { messageHandlers: handlers }, configurable: true })
+MAV_ENGINE_HOST_EOF
+cat > "$APPDIR/static/ma_voice.js" << 'MAV_MA_VOICE_EOF'
+// ma_voice.js: Ma Reader's text shown to the Ebook Reader's speech engine (engine/speech.js, that app's own file, unchanged)
+// as the 'view' it expects from foliate: one section, scrolled instead of paged. window.MAV is all the page uses.
+import { ask, player } from './engine_host.js'
+import * as engine from './engine/speech.js'
+
+const $ = s => document.querySelector(s)
+const TOP = 12, BOTTOM = 70
+let doc = null, index = 0, page = null           // page = { place(range), ended(), loop(), changed(playing) }, from index.html
+
+const newDoc = () => ({
+  body: { classList: { contains: () => false }, style: { setProperty() {} } },     // the engine repaints a book's page; not ours
+  documentElement: { lang: 'en' }, defaultView: window,
+  createTreeWalker: (_, what, filter) => document.createTreeWalker($('#doc'), what, filter),
+  createRange: () => document.createRange(),
+})
+const box = r => { const a = r.getClientRects(); return a.length ? a[0] : r.getBoundingClientRect() }
+function scrollTo(r) {
+  const sc = $('#readerScroll'), d = box(r).top - sc.getBoundingClientRect().top - TOP
+  if (Math.abs(d) > 2) sc.scrollBy({ top: d, behavior: 'auto' })
+}
+const view = {
+  book: { sections: [] },
+  getCFI: (_, r) => r,
+  get lastLocation() {
+    if (!doc) return null
+    return { range: { startContainer: { ownerDocument: doc }, comparePoint(node, off) {
+      const r = document.createRange(), n = node.nodeValue?.length ?? 0
+      r.setStart(node, Math.max(0, Math.min(off, n - 1))); r.setEnd(node, Math.min(n, Math.max(off, 1)))
+      const b = box(r), s = $('#readerScroll').getBoundingClientRect()
+      return b.bottom < s.top + 4 ? -1 : b.top > s.bottom - BOTTOM ? 1 : 0
+    } } }
+  },
+  renderer: {
+    getContents: () => doc ? [{ doc, index }] : [],
+    scrollToAnchor: async r => scrollTo(r),
+    nextSection: async () => { if (page?.loop()) { doc = newDoc(); index++ } },
+  },
+}
+const lit = () => { const h = window.CSS?.highlights?.get('mantra-sent'); return h ? [...h][0] : null }
+const at = () => engine.doorState().sentence
+const told = () => { const r = lit(); if (r) page?.place(r) }
+
+// paused before its clip was ready, the engine starts at the first sentence on the page; here many are on it, so the lit one is held
+function hold() {
+  const r = lit(), last = engine.doorState().events.filter(e => / sound /.test(e)).pop()
+  if (r && !last?.includes(` s${at()} `) && view.lastLocation.range.comparePoint(r.startContainer, r.startOffset) === 0) engine.step(0)
+}
+
+window.MAV = {
+  player,
+  playing: () => engine.doorState().playing,
+  state: engine.doorState,
+  // a new text, standing at the sentence that holds (node, 0), or at its beginning
+  open(id, node) {
+    engine.reset(); doc = newDoc(); index = 0; bookId = id
+    engine.step(0)
+    if (node && lit()) {
+      engine.step(1e9)
+      let lo = 0, hi = at()
+      while (lo < hi) {                           // the last sentence that starts at or before the node
+        const mid = (lo + hi + 1) >> 1
+        engine.step(mid - at())
+        if (lit().comparePoint(node, 0) >= 0) lo = mid; else hi = mid - 1
+      }
+      engine.step(lo - at())
+    }
+    const r = lit(); if (r) scrollTo(r)
+    engine.warm()
+  },
+  close() { engine.reset(); doc = null },
+  toggle() { if (doc) { if (!this.playing()) hold(); engine.toggle() } },
+  play() { if (doc && !this.playing()) this.toggle() },
+  pause() { if (this.playing()) engine.toggle() },
+  step(d) { if (!doc) return; engine.step(d); told() },
+  speed: d => engine.stepSpeed(d),
+  speedNow: () => engine.doorState().speed,
+}
+let bookId = ''
+
+// LIVE's voice is a setting of the host (Edmund here); the engine's own label knows only Beatrice, so ours stands there
+async function live(id) {
+  const s = await ask({ type: 'liveVoice', id })
+  const sel = $('#liveVoice')
+  sel.replaceChildren(...s.voices.map(v => new Option(v.name, v.id, false, v.id === s.voice)))
+}
+$('#liveVoice').onchange = async e => { MAV.pause(); await live(e.target.value); const r = lit(); if (r && bookId) MAV.open(bookId, r.startContainer) }
+
+const paint = () => {
+  page?.changed(engine.doorState().playing)
+  document.body.dataset.voice = engine.doorState().engine
+}
+new MutationObserver(paint).observe($('#readBtn'), { attributes: true })
+new MutationObserver(paint).observe($('#speedNow'), { childList: true })
+new MutationObserver(paint).observe($('#footVoice'), { childList: true })
+export async function start(p) {
+  page = p
+  await Promise.all([engine.initSpeech(() => doc ? view : null, () => bookId, () => { const r = lit(); if (r) { scrollTo(r); page.place(r) } })     // the lit sentence: the range given is empty and ends in the one before
+    , live()])
+  paint()
+}
+window.MAVstart = start
+window.dispatchEvent(new Event('mav-ready'))
+MAV_MA_VOICE_EOF
+cat > "$APPDIR/static/engine/speech.js" << 'MAV_SPEECH_EOF'
+// speech.js (v3): the book that reads to you. Three engines, chosen with the LIVE / LOCAL / EDGE switch and remembered:
+//   live  = Speechify, Beatrice; local = a cloned voice of the Voice Engine on this Mac (127.0.0.1:8837), gwyneth by default;
+//   edge  = (v10, R8) Microsoft Edge's neural voices through the same Voice Engine: free, no key, light. Refused -> LOCAL, said.
+// The Swift side (app/Speech.swift) makes or finds each sentence (audio + word marks, cached per book); this page cuts the
+// section into sentences, plays them one after another, prepares the next ones ahead, and lights the text exactly like
+// MA Reader Web: the sentence a yellow band #ffd93b with dark ink, the word being said a red block #e23b4e with white ink,
+// whole words (CSS Custom Highlight API: no element is added, so the paginated layout never moves). The page turns by itself
+// to the word being read; foliate's relocate then saves the place.
+// Word timing (MANTRA_MANIFEST modules/word-timing.md): match by POSITION, never by text; never scale by the speed.
+// v4: on a scanned page (scan.js, page view) the same ranges light boxes drawn over the picture instead (scanLight).
+import { scanLight } from './scan.js'
+import { flatSelect, flatList } from './flatselect.js'
+import { SPEEDS, onScale, label, next } from './speeds.js'
+
+const $ = s => document.querySelector(s)
+const native = window.webkit?.messageHandlers?.speech
+const ask = m => native ? native.postMessage(m) : Promise.resolve({ ok: false, error: 'Reading aloud works in the app.' })
+
+const BLOCKS = 'p,div,h1,h2,h3,h4,h5,h6,li,blockquote,td,th,dd,dt,figcaption,pre,section,article,tr,caption,header,footer,aside'
+const MAX = 900                                   // a sentence longer than this is read in parts, cut at a word
+
+let getView = () => null, getBook = () => '', savePlace = () => {}
+let prefs = { engine: 'live', voice: 'gwyneth', model: 'pocket', speed: 1, edgeVoice: 'en-US-AvaMultilingualNeural' }   // LOCAL = gwyneth (Marko, 19.12.2026)
+const ENGINES = { live: 'Speechify', local: 'local', edge: 'Edge' }
+const voiceOf = e => e === 'edge' ? prefs.edgeVoice : prefs.voice
+let st = { playing: false, sents: [], idx: 0, doc: null, section: -1, token: 0, made: new Map(), chain: Promise.resolve(),
+           marks: [], w: -1, raf: 0, turning: false, loaded: false, stepped: false }
+let status = { keys: { count: 0 }, engine: { up: false, voices: [] }, edge: { up: false, voices: [] } }
+// v9 (R9): the sound is played by the app itself on the output device chosen in the top bar (app/Audio.swift), not by the
+// page: a web view's sound cannot be routed. This object keeps the old <audio> calls; its clock is the native player's
+// time (30 updates a second), smoothed between updates. In a plain browser (tests) it falls back to <audio>.
+const nativeAudio = window.webkit?.messageHandlers?.audio
+const audio = nativeAudio ? (() => {
+  const a = { file: '', started: false, playing: false, t: 0, at: 0, rate: 1, level: 0, onended: null }
+  window.__mantraAudio = {
+    tick(t, level, playing, ended) {
+      a.t = t; a.at = performance.now(); a.level = level; a.playing = playing
+      if (ended && a.onended) { a.started = false; a.onended() }
+      window.dispatchEvent(new CustomEvent('mantra-level', { detail: level }))
+    },
+  }
+  return {
+    get currentTime() { return a.playing ? a.t + (performance.now() - a.at) / 1000 * a.rate : a.t },
+    set playbackRate(r) { a.rate = r; nativeAudio.postMessage({ type: 'rate', rate: r }) },
+    get playbackRate() { return a.rate },
+    set onended(f) { a.onended = f },
+    load(file, rate) { a.file = file; a.rate = rate; a.started = false; a.t = 0; a.at = performance.now() },
+    get src() { return a.file },
+    async play() {
+      if (!a.file) throw new Error('nothing loaded')
+      const r = await nativeAudio.postMessage(a.started ? { type: 'resume' } : { type: 'play', file: a.file, rate: a.rate })
+      if (r && r.ok === false) throw new Error(r.error || 'the sound could not start')
+      a.started = true; a.playing = true; a.at = performance.now()
+    },
+    pause() { a.playing = false; nativeAudio.postMessage({ type: 'pause' }) },
+    removeAttribute() { a.file = ''; a.started = false; a.playing = false; a.t = 0; nativeAudio.postMessage({ type: 'stop' }) },
+  }
+})() : (() => { const x = new Audio(); x.preservesPitch = true; x.load2 = true; return x })()
+
+// ---------- the text of a section, cut into sentences, with a way back to the page (ranges) ----------
+function build(doc) {
+  const out = { str: '', nodes: [], sents: [] }
+  if (!doc?.body) return out
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, {
+    acceptNode: n => !n.nodeValue || !n.parentElement || n.parentElement.closest('script,style,noscript,rt,rp')
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+  })
+  let last = null, n
+  while ((n = walker.nextNode())) {
+    const b = n.parentElement.closest(BLOCKS) || doc.body
+    if (last && b !== last) out.str += '\n'
+    last = b
+    out.nodes.push({ node: n, start: out.str.length })
+    out.str += n.nodeValue
+  }
+  const lang = doc.documentElement.lang || 'en'
+  const seg = new Intl.Segmenter(lang, { granularity: 'sentence' })
+  for (const { segment, index } of seg.segment(out.str)) {
+    let s = index, e = index + segment.length
+    while (s < e && /\s/.test(out.str[s])) s++
+    while (e > s && /\s/.test(out.str[e - 1])) e--
+    if (e <= s || !/[\p{L}\p{N}]/u.test(out.str.slice(s, e))) continue
+    // a very long "sentence" (a list, a table run together) is read in parts, cut after a word
+    while (e - s > MAX) {
+      let cut = out.str.lastIndexOf(' ', s + MAX)
+      if (cut <= s) cut = s + MAX
+      out.sents.push(sentence(out.str, s, cut))
+      s = cut; while (s < e && /\s/.test(out.str[s])) s++
+    }
+    out.sents.push(sentence(out.str, s, e))
+  }
+  return out
+}
+
+// the text the voice gets (soft hyphens out, line breaks as spaces) and a map from its characters back to the section's
+// v5 (R6): whitespace runs become ONE space, exactly as the Voice Engine does (' '.join(text.split())) before it counts
+// its word offsets: before, a line break with spaces around it shifted every later red word by a letter or more.
+function sentence(str, s, e) {
+  let text = '', map = []
+  for (let i = s; i < e; i++) {
+    const c = str[i]
+    if (c === '\u00AD') continue
+    if (/\s/.test(c)) {
+      if (!text.length || text[text.length - 1] === ' ') continue
+      text += ' '; map.push(i); continue
+    }
+    text += c
+    map.push(i)
+  }
+  if (text.endsWith(' ')) { text = text.slice(0, -1); map.pop() }
+  map.push(e)
+  return { s, e, text, map }
+}
+
+function point(nodes, off, isEnd) {
+  let lo = 0, hi = nodes.length - 1
+  while (lo < hi) {                               // the last node starting at or before off (end: strictly before)
+    const mid = (lo + hi + 1) >> 1
+    if (isEnd ? nodes[mid].start < off : nodes[mid].start <= off) lo = mid; else hi = mid - 1
+  }
+  const { node, start } = nodes[lo]
+  return [node, Math.max(0, Math.min(node.nodeValue.length, off - start))]
+}
+
+function range(off0, off1) {
+  const r = st.doc.createRange()
+  r.setStart(...point(st.built.nodes, off0, false))
+  r.setEnd(...point(st.built.nodes, off1, true))
+  return r
+}
+
+// ---------- the highlight ----------
+function light(name, r) {
+  if (st.doc?.body?.classList.contains('scan') && scanLight(st.doc, name, r)) return
+  const w = st.doc?.defaultView
+  if (!w?.CSS?.highlights) return
+  if (r) w.CSS.highlights.set(name, new w.Highlight(r)); else w.CSS.highlights.delete(name)
+}
+function unlight() { light('mantra-sent'); light('mantra-word') }
+
+// v3 leftover 1: WebKit left a dark box where the old sentence band was (same line as the new one). A new sentence repaints
+// the whole page: the body's background flips between two colours no eye can tell apart.
+let flip = false
+function repaint() {
+  const b = st.doc?.body
+  if (!b || b.classList.contains('scan')) return
+  flip = !flip
+  b.style.setProperty('background-color', flip ? '#1e1a17' : '#1e1a16', 'important')
+}
+
+export const highlightCSS = `
+  ::highlight(mantra-sent) { background-color: #ffd93b; color: #10120a; }
+  ::highlight(mantra-word) { background-color: #e23b4e; color: #ffffff; }
+`
+
+// the page follows the word: when the word is not on the page shown, turn to it
+async function follow(r) {
+  const view = getView()
+  const loc = view?.lastLocation
+  if (!loc?.range || loc.range.startContainer.ownerDocument !== st.doc) return
+  let where = 0
+  try { where = loc.range.comparePoint(r.startContainer, r.startOffset) } catch { return }
+  if (where === 0) return
+  st.turning = true
+  try { await view.renderer.scrollToAnchor(r) } finally { st.turning = false }
+}
+
+function onPage(r) {
+  const loc = getView()?.lastLocation
+  if (!loc?.range || loc.range.startContainer.ownerDocument !== st.doc) return false
+  try { return loc.range.comparePoint(r.endContainer, r.endOffset) >= 0 && loc.range.comparePoint(r.startContainer, r.startOffset) <= 0 } catch { return false }
+}
+
+// the reading place is the sentence being read (not the page's first line, which can be half a hyphenated word)
+function place(s) {
+  try { savePlace(getView().getCFI(st.section, range(s.s, s.s))) } catch {}
+}
+export const reading = () => st.playing || st.loaded
+
+// v22 (R6): the last 30 things the player did, with the reason of every stop, in the door's /state (events)
+const events = []
+const ev = (what, more = '') => { events.push(`${new Date().toISOString().slice(11, 23)} ${what} p${st.section + 1} s${st.idx}${more ? ' ' + more : ''}`); if (events.length > 30) events.shift() }
+
+// ---------- the player ----------
+function current() {
+  const view = getView()
+  const c = view?.renderer?.getContents?.()?.[0]
+  return c ? { doc: c.doc, index: c.index } : null
+}
+
+function prepare() {
+  const c = current()
+  if (!c) return false
+  if (c.doc !== st.doc) {
+    // v21 (R6 bug of p. 320): a new page forgets the old page's place AND its clip. Before, st.idx / st.loaded stayed, so
+    // Play "resumed" the old page's half-played clip while it lit the new page's sentence of the same number; the real
+    // start came only when that clip ended (Play -> sound 3.4-11 s, and a stop/restart when the old clip was already over)
+    const had = st.doc
+    st.doc = c.doc; st.section = c.index
+    st.built = build(c.doc); st.sents = st.built.sents
+    st.made = new Map(); st.jobs = new Map(); st.gen = (st.gen || 0) + 1    // v29: queued pre-makes of the old page drop
+    st.idx = 0; st.loaded = false; st.stepped = false; st.clipOf = null
+    if (had && audio.src) audio.removeAttribute('src')
+  }
+  return st.sents.length > 0
+}
+
+// the first sentence that is still on the page shown (not ended before it)
+function firstOnPage() {
+  const vis = getView()?.lastLocation?.range
+  if (!vis || vis.startContainer.ownerDocument !== st.doc) return 0
+  for (let i = 0; i < st.sents.length; i++) {
+    const s = st.sents[i], [n, o] = point(st.built.nodes, s.e, true)
+    try { if (vis.comparePoint(n, o) >= 0) return i } catch {}
+  }
+  return 0
+}
+
+// v29 (R6): made-ahead sentences wait their turn here, at most PRE_MAX asked at once; one asked for a page that is no
+// longer the one read (st.gen changed) is dropped before it starts. Before, every page opened left 6-10 Edge requests
+// running, the app allowed 6 at a time to the Voice Engine, and Play's own sentence waited behind them (8.9 s on p. 412,
+// nothing at all 16 s after Play on p. 299). The sentence Play needs never waits in this queue (urgent).
+const PRE_MAX = 6
+let preRunning = 0
+const preQueue = []
+function preRun(job) {
+  if (job.started) return
+  job.started = true; preRunning++
+  ask(job.req).then(job.resolve, e => job.resolve({ ok: false, error: String(e?.message || e) }))
+    .finally(() => { preRunning--; prePump() })
+}
+function prePump() {
+  while (preRunning < PRE_MAX && preQueue.length) {
+    const j = preQueue.shift()
+    if (j.started) continue
+    if (j.gen !== null && j.gen !== st.gen) { j.started = true; j.resolve({ ok: false, skipped: true, error: 'left behind' }); continue }
+    preRun(j)
+  }
+}
+function preAsk(req, urgent, keep = false) {
+  const job = { req, gen: keep ? null : st.gen, started: false }   // keep: the next page's, wanted after the turn
+  job.promise = new Promise(r => { job.resolve = r })
+  if (urgent) preRun(job); else { preQueue.push(job); prePump() }
+  return job
+}
+
+function make(i, urgent = false) {
+  const key = prefs.engine + '|' + voiceOf(prefs.engine) + '|' + prefs.model + '|' + i
+  const old = st.jobs?.get(key)
+  if (urgent && old && !old.started) preRun(old)                   // v29: Play needs it now: out of the queue
+  if (st.made.has(key) && urgent) {                                 // a pre-make that was dropped is asked again
+    const was = st.made.get(key)
+    st.made.set(key, was.then(r => r?.skipped ? ask(old?.req) : r))
+  }
+  if (!st.made.has(key)) {
+    const text = st.sents[i].text
+    const req = { type: 'sentence', text, engine: prefs.engine, voice: voiceOf(prefs.engine), model: prefs.model, book: getBook() }   // v5: text already squeezed
+    // LOCAL: one at a time, in reading order (the engine makes one clip at a time anyway). v10: EDGE and LIVE are network
+    // calls that wait on the service (Edge: 2.5-7 s before its first byte), so they are asked side by side, not chained
+    const local = req.engine === 'local'
+    const job = local ? null : preAsk(req, urgent)
+    if (job) { st.jobs = st.jobs || new Map(); st.jobs.set(key, job) }
+    const p = (local ? st.chain.catch(() => {}) : Promise.resolve()).then(async () => {
+      const t0 = performance.now()
+      const r = await (job ? job.promise : ask(req))
+      // v3 leftover 3: LOCAL slower than the voice (made in more than 70 % of the clip's length): make 6 ahead, not 3
+      if (r?.ok && !r.cached && req.engine === 'local') {
+        const dur = (r.marks?.length ? r.marks[r.marks.length - 1].t : 0) + 0.6
+        if ((performance.now() - t0) / 1000 > dur * 0.7) aheadLocal = 6
+      }
+      return r
+    })
+    if (local) st.chain = p
+    st.made.set(key, p)
+  }
+  return st.made.get(key)
+}
+
+// v43: a failed answer is not kept: the next ask for this sentence goes to the engine again
+function forget(i) {
+  const key = prefs.engine + '|' + voiceOf(prefs.engine) + '|' + prefs.model + '|' + i
+  st.made.delete(key); st.jobs?.delete(key)
+}
+
+let aheadLocal = 3
+function ahead(i) {
+  if (st.edgeBack) return                         // v43: LOCAL stands in for one sentence; nothing LOCAL is made ahead
+  // v29: EDGE ahead by length, not by count: about 25 s of speech (400 letters), at most 12 sentences. Edge now takes 6-9 s
+  // a clip; 4 short index entries (1.5 s each) were less than that and left 4-6 s silences
+  // v45: at 4x the same text is over in a quarter of the time, so more of it is made ahead
+  const fast = Math.max(1, Math.ceil(prefs.speed))
+  let k = 1
+  if (prefs.engine === 'edge') {
+    for (let chars = 0; k <= 12 * fast && i + k < st.sents.length && chars < 400 * fast; k++) { make(i + k); chars += st.sents[i + k].text.length }
+  } else {
+    const n = (prefs.engine === 'local' ? aheadLocal : 2) * fast
+    for (; k <= n && i + k < st.sents.length; k++) make(i + k)
+  }
+  if (i + k >= st.sents.length - 1) warmNext()
+}
+
+// v23 (R6): the next page's first sentences are made while this page is still read (a page turn was 0.2-0.9 s of silence:
+// its second sentence was made only after the turn). The next section's text comes from its own document (same HTML as
+// the one foliate will show, so the same sentences); the app's cache is keyed by the text, so they are found at the turn.
+// EDGE and LIVE only: LOCAL makes one clip at a time and is already behind.
+// v31 (R6, strategy 19:05: "the first two sentences of the NEXT page, the PREVIOUS page and the page where he LAST
+// STOPPED"): one warm-up for any section, each section warmed once per book + engine + voice. Every made sentence stays
+// in the app's cache (keyed by text + voice per book, cleared only by Settings > Clear), so a page read once starts at
+// once for ever.
+const warmed = new Set()
+function preMake(texts) {
+  for (const t of texts)
+    preAsk({ type: 'sentence', text: t, engine: prefs.engine, voice: voiceOf(prefs.engine), model: prefs.model, book: getBook() }, false, true)
+}
+async function warmSection(k, n, what) {
+  const sections = getView()?.book?.sections
+  if (!sections || prefs.engine === 'local' || !native) return
+  const step = what === 'previous' ? -1 : 1
+  while (k >= 0 && k < sections.length && sections[k]?.linear === 'no') k += step
+  const key = getBook() + '|' + prefs.engine + '|' + voiceOf(prefs.engine) + '|' + k
+  if (k < 0 || k >= sections.length || k === st.section || warmed.has(key) || !sections[k]?.createDocument) return
+  warmed.add(key)
+  try {
+    const sents = build(await sections[k].createDocument()).sents
+    preMake(sents.slice(0, n).map(x => x.text))
+    ev(what + ' page pre-made', `${Math.min(n, sents.length)} sentences of p${k + 1}`)
+  } catch (e) { warmed.delete(key); ev(what + ' page not pre-made', e.message || '') }
+}
+// v23: the next page's first 3 while this page is read (a page turn finds them); v31: the previous page's first 2
+function warmNext() { warmSection(st.section + 1, 3, 'next') }
+function warmPrev() { warmSection(st.section - 1, 2, 'previous') }
+// v31: the sentence where reading last stopped and the one after it, again whenever another page opens (a jump back to
+// it starts at once; a cache hit costs nothing)
+function warmStopped() {
+  const l = st.lastStop
+  if (!l || l.book !== getBook() || l.section === st.section || prefs.engine === 'local' || !native) return
+  preMake(l.texts)
+  ev('last stop pre-made', `p${l.section + 1} s${l.idx}`)
+}
+function noteStop() {
+  const s = st.sents?.[st.idx]
+  if (!s || !st.doc) return
+  st.lastStop = { book: getBook(), section: st.section, idx: st.idx, texts: st.sents.slice(st.idx, st.idx + 2).map(x => x.text) }
+}
+
+async function playAt(i) {
+  const my = ++st.token
+  audio.pause()
+  cancelAnimationFrame(st.raf)
+  if (i >= st.sents.length) return nextSection(my)
+  if (i < 0) i = 0
+  if (st.edgeBack && st.edgeBack.i !== i) { prefs.engine = 'edge'; st.edgeBack = null; paint() }   // v43: LOCAL was for one sentence
+  st.idx = i; st.loaded = false; st.stepped = false
+  const s = st.sents[i]
+  light('mantra-word')
+  light('mantra-sent')
+  repaint()
+  light('mantra-sent', range(s.s, s.e))
+  await follow(range(s.s, Math.min(s.e, s.s + 1)))
+  place(s)
+  const made = make(i, true)                    // this sentence first (v29: never queued), then the ones after it
+  ahead(i)
+  // v5 (R6): an honest clock while the voice is made, never a frozen line
+  const t0 = performance.now()
+  const wait = setInterval(() => {
+    if (my !== st.token) return
+    const secs = Math.round((performance.now() - t0) / 1000)
+    say(`${edgeNote ? 'EDGE was refused, so LOCAL reads. ' : ''}making the ${ENGINES[prefs.engine] || prefs.engine} voice… ${secs} s`)
+    // the local engine can be slow when the Mac is short of memory: offer the voice that is ready now
+    if (prefs.engine === 'local' && secs >= 4 && status.keys.count) {
+      const b = document.createElement('a'); b.className = 'mp-link'; b.textContent = 'Read with LIVE now'
+      b.onclick = () => { setPref('engine', 'live'); playAt(st.idx) }
+      $('#rstatus').append(' ', b)
+    }
+  }, 1000)
+  let r
+  try { r = await made } finally { clearInterval(wait) }
+  if (my !== st.token) return
+  const took = (performance.now() - t0) / 1000
+  if (took > 0.3) console.log(`[speech] sentence ${i} ready in ${took.toFixed(2)} s (${prefs.engine}${r?.cached ? ', cache' : ''})`)
+  // v10 (R8): EDGE refused (Microsoft changed or refused its service): read on with LOCAL and say so
+  // v43 (R6, measured 21.12.2026): one Edge time-out (receive 30 s) switched the SAVED engine to LOCAL, and LOCAL on a
+  // Mac with full swap took 40-50 s a sentence: the reading went silent for minutes, even after a restart. Now Edge is
+  // asked once more; only a second refusal reads THIS sentence with LOCAL (not saved), and the next one is EDGE again.
+  if (!r?.ok && prefs.engine === 'edge' && status.engine.up && !/not running/.test(r?.error || '')) {
+    forget(i)
+    if (st.edgeRetry !== i) { st.edgeRetry = i; ev('edge retry', (r?.error || '').slice(0, 80)); return playAt(i) }
+    st.edgeRetry = null; prefs.engine = 'local'; st.edgeBack = { i }; edgeNote = true; paint()
+    ev('edge refused twice, LOCAL for one sentence')
+    say(`${r?.error || 'EDGE did not answer.'} This sentence with LOCAL.`)
+    return playAt(i)
+  }
+  if (r?.ok && st.edgeRetry === i) st.edgeRetry = null
+  if (!r?.ok) return failed(r)
+  if (!edgeNote) say('')
+  edgeNote = false
+  st.marks = (r.marks || []).map(m => ({ t: m.t, a: s.map[Math.min(m.s, s.map.length - 1)], b: s.map[Math.min(m.e, s.map.length - 1)] }))
+  st.w = -1
+  if (nativeAudio) audio.load(r.file, prefs.speed)            // v9: the clip's file, played by the app on the chosen device
+  else {
+    const bytes = Uint8Array.from(atob(r.audio), c => c.charCodeAt(0))
+    if (audio.src) URL.revokeObjectURL(audio.src)
+    audio.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }))
+    audio.playbackRate = prefs.speed
+  }
+  const doc = st.doc
+  audio.onended = () => { clipDone(i, my); if (st.idx === i && st.doc === doc && st.playing && my === st.token) playAt(i + 1) }
+  st.loaded = true; st.clipOf = { doc, i }
+  if (!st.playing) return                       // paused while it was being made: Space plays it
+  try { await audio.play() } catch (e) { if (my === st.token) return failed({ error: 'The sound could not start: ' + e.message }) }
+  if (st.asked && st.p2s == null) {
+    st.p2s = Math.round(performance.now() - st.asked); st.p2sFrom = r.cached ? 'cache' : took < 0.05 ? 'pre-made' : 'made now'
+    console.log(`[speech] Play -> sound ${st.p2s} ms (${st.p2sFrom})`)
+  }
+  ev('sound', `${r.cached ? 'cache' : took < 0.05 ? 'pre-made' : 'made ' + took.toFixed(1) + ' s'}`)
+  st.clip = { t0: performance.now(), speed: prefs.speed, late: 0 }
+  tick(my)
+}
+
+// v45: the last whole clip, measured, for the door: its seconds by the wall clock, and how late a word was lit at worst
+function clipDone(i, my) {
+  const c = st.clip
+  if (!c || my !== st.token) return
+  st.lastClip = { page: st.section + 1, sentence: i, speed: c.speed, seconds: +((performance.now() - c.t0) / 1000).toFixed(3),
+                  words: st.marks.length, lit: st.w + 1, word_late_ms: Math.round(c.late) }
+}
+
+// the word whose start the playhead has passed, by position (never by its letters)
+function tick(my) {
+  if (my !== st.token || !st.playing) return
+  const t = audio.currentTime
+  let w = st.w
+  while (w + 1 < st.marks.length && st.marks[w + 1].t <= t) w++
+  if (w !== st.w && w >= 0) {
+    st.w = w
+    if (st.clip) st.clip.late = Math.max(st.clip.late, (t - st.marks[w].t) / prefs.speed * 1000)
+    const m = st.marks[w], r = range(m.a, m.b)
+    light('mantra-word', r)
+    follow(r)
+  }
+  st.raf = requestAnimationFrame(() => tick(my))
+}
+
+async function nextSection(my) {
+  const view = getView()
+  const before = st.section
+  st.turning = true
+  try { await view?.renderer?.nextSection?.() } finally { st.turning = false }
+  if (my !== st.token) return
+  const c = current()
+  if (!c || c.index === before) return stop('The end of the book.')
+  ev('next page')
+  st.doc = null
+  if (!prepare()) return playAt(st.sents.length)       // an empty section (a picture): on to the next
+  playAt(0)
+}
+
+let edgeNote = false
+function failed(r) {
+  ev('FAILED', r?.error || '')
+  st.playing = false; paint()
+  if (r?.allSpent) say('Every Speechify key is at its limit.', true)
+  else say(r?.error || 'The voice did not answer.', false)
+}
+
+function stop(msg, why) {
+  ev('STOP', why || msg || '')
+  if (st.playing) noteStop()
+  st.token++
+  st.playing = false
+  audio.pause()
+  cancelAnimationFrame(st.raf)
+  light('mantra-word')
+  paint()
+  if (msg) say(msg)
+}
+
+export function toggle() {
+  if (st.playing) {                     // pause: the sentence band stays, softly; Space again goes on from here
+    ev('pause'); noteStop(); st.playing = false; st.clip = null; st.waiting = false; audio.pause(); paint(); return
+  }
+  if (!getView()) return say('Open a book first.')
+  st.asked = performance.now(); st.p2s = null; st.p2sFrom = 'resume'           // v19 (R6): Play -> sound, measured here, given to the door
+  if (prefs.engine === 'live' && !status.keys.count) return say('No Speechify key found. Choose the key file in Settings, or read with LOCAL.', true)
+  st.playing = true; paint()
+  // v24 (R6, the real stop of p. 320): Play while a page is still opening (a scanned page waits for its OCR) read the OLD
+  // page, and the new page's load then stopped the reading after one sentence. Now Play waits for that page, says so,
+  // and its load does not count as a page turned by hand
+  if (navWait) {
+    ev('play waits for the page'); say('opening the page…'); st.waiting = true
+    navWait.then(() => { if (!st.waiting) return; st.waiting = false; if (st.playing) begin() })
+    return
+  }
+  begin()
+}
+
+function begin() {
+  if (!prepare()) { st.playing = false; paint(); return say('Nothing to read on this page.') }
+  const s = st.sents[st.idx]
+  // go on where it paused: only the clip made for THIS sentence of THIS page (v21)
+  ev('play')
+  if (st.loaded && s && st.clipOf?.doc === st.doc && st.clipOf?.i === st.idx && onPage(range(s.s, s.e))) {
+    const my = st.token
+    audio.play().then(() => { if (st.p2s == null) st.p2s = Math.round(performance.now() - st.asked) }, () => playAt(st.idx))
+    tick(my); return
+  }
+  playAt(st.stepped ? st.idx : firstOnPage())
+}
+
+// the app's --read (tests): the engine named, then read from the page shown
+export function start(engine) {
+  if (engine === 'live' || engine === 'local' || engine === 'edge') setPref('engine', engine)
+  if (!st.playing) setTimeout(toggle, 600)
+}
+
+// v37: AUDIO mode, a click in the text reads from the word clicked. The sentence it is in is cut at that word (the first
+// half stays a sentence of its own, so ⏮ still finds it); what was made for this page is asked again (the app's cache is
+// keyed by the text, so nothing already made is made twice)
+export function readFrom(doc, x, y) {
+  if (!getView() || !prepare() || doc !== st.doc) return false
+  const c = doc.caretRangeFromPoint?.(x, y)
+  if (!c || c.startContainer.nodeType !== 3) return false
+  const k = st.built.nodes.findIndex(n => n.node === c.startContainer)
+  if (k < 0) return false
+  const str = st.built.str
+  let off = st.built.nodes[k].start + c.startOffset
+  while (off > 0 && /[\p{L}\p{N}'’\u00AD-]/u.test(str[off - 1])) off--     // back to the start of the clicked word
+  let i = st.sents.findIndex(t => off < t.e)
+  if (i < 0) return false
+  const t = st.sents[i]
+  if (off > t.s) {
+    while (off < t.e && /\s/.test(str[off])) off++
+    if (off < t.e) {
+      st.sents.splice(i, 1, sentence(str, t.s, off), sentence(str, off, t.e)); i++
+      st.made = new Map(); st.jobs = new Map(); st.gen = (st.gen || 0) + 1
+    }
+  }
+  if (prefs.engine === 'live' && !status.keys.count) { say('No Speechify key found. Choose the key file in Settings, or read with LOCAL.', true); return true }
+  ev('play from the word clicked', JSON.stringify(st.sents[i].text.split(' ').slice(0, 3).join(' ')))
+  st.asked = performance.now(); st.p2s = null; st.p2sFrom = 'click'
+  st.playing = true; st.waiting = false; paint()
+  playAt(i)
+  return true
+}
+
+export function step(d) {
+  if (!getView() || !prepare()) return
+  const i = Math.max(0, Math.min(st.sents.length - 1, st.idx + d))
+  if (st.playing) playAt(i)
+  else { st.idx = i; st.stepped = true; st.loaded = false; const s = st.sents[i]; light('mantra-word'); light('mantra-sent', range(s.s, s.e)); follow(range(s.s, s.s + 1)); audio.removeAttribute('src') }
+}
+
+// a new book, or the reader moved to another chapter by hand: reading stops
+export function reset() {
+  stop('', 'a new book or view'); unlight(); st.doc = null; st.sents = []; st.idx = 0; st.loaded = false; st.stepped = false; st.made = new Map(); audio.removeAttribute('src')
+}
+// v18 (R6, strategy 19.12: "cache the first sentences of the page the moment a book or page opens (EDGE is free), so
+// Play starts at once"): half a second after the page settles, its first three sentences are made (EDGE only: LIVE costs
+// credit, LOCAL would load a Mac that is short of memory). They land in the app's cache; Play then finds them ready.
+let warmTimer = 0
+// v20: also on the new section's load (relocate can come while the old page is still the one shown), and again a
+// second later while the page has no sentences yet (a scanned page still being laid out)
+export function warm(tries = 8) {
+  clearTimeout(warmTimer)
+  warmTimer = setTimeout(() => {
+    if (st.playing || prefs.engine !== 'edge' || !native || !getView()) return
+    if (!prepare()) { if (tries > 0) warm(tries - 1); return }
+    const i = firstOnPage()
+    for (let k = 0; k < 3 && i + k < st.sents.length; k++) make(i + k)
+    warmNext()                                    // v24: and the next page's first sentences (a page turn finds them)
+    warmPrev(); warmStopped()                     // v31: the previous page's first 2, the last stop's 2
+  }, 150)                                         // v24: 150 ms, not 500: Edge needs 2.5 s+ itself, start sooner
+}
+
+export function onLoad() {
+  if (!st.turning && st.playing && !st.waiting) stop('', 'a page was loaded by hand')
+  if (navWait) { navLoaded = true; clearTimeout(navTimer); navTimer = setTimeout(endNav, 1500) }   // relocate ends it sooner
+}
+export function onRelocate() { if (navLoaded) endNav() }
+
+// v24: a page being opened, from any path (keys, contents, the door, the page bar): every section's load() is watched,
+// the wait ends at the relocate after its load (the page is laid out and its place known), or when the load failed
+let navWait = null, navDone = null, navLoaded = false, navTimer = 0
+function endNav() { clearTimeout(navTimer); navLoaded = false; const d = navDone; navWait = null; navDone = null; d?.() }
+export function watchNav(view) {
+  for (const sec of view?.book?.sections || []) {
+    if (!sec?.load || sec.__watched) continue
+    const load = sec.load.bind(sec); sec.__watched = true
+    sec.load = (...a) => {
+      if (!navWait) navWait = new Promise(r => { navDone = r })
+      navLoaded = false
+      const p = Promise.resolve(load(...a))
+      p.catch(() => endNav())
+      return p
+    }
+  }
+}
+
+// ---------- the controls ----------
+function say(text, offerLocal) {
+  const el = $('#rstatus')
+  el.textContent = text || ''
+  if (offerLocal && prefs.engine === 'live') {
+    const b = document.createElement('a'); b.className = 'mp-link'; b.textContent = 'Read with LOCAL'
+    b.onclick = () => { setPref('engine', 'local'); toggle() }
+    el.append(' ', b)
+  }
+}
+
+function paint() {
+  const b = $('#readBtn')
+  b.classList.toggle('on', st.playing)
+  b.setAttribute('aria-label', st.playing ? 'pause reading' : 'read aloud')
+  $('#speedNow').textContent = label(prefs.speed)
+  $('#slower').classList.toggle('end', prefs.speed === SPEEDS[0]); $('#faster').classList.toggle('end', prefs.speed === SPEEDS.at(-1))
+  const noKey = !status.keys.count
+  for (const e of document.querySelectorAll('[data-engine]')) {
+    e.classList.toggle('chosen', e.dataset.engine === prefs.engine)
+    if (e.dataset.engine === 'live') { e.classList.toggle('off', noKey); e.title = noKey ? 'no Speechify key found' : 'Speechify, Beatrice' }
+    if (e.dataset.engine === 'local') { e.classList.toggle('off', !status.engine.up); e.title = status.engine.up ? 'Voice Engine on this Mac' : 'the Voice Engine is not running' }
+    if (e.dataset.engine === 'edge') { e.classList.toggle('off', !status.edge?.up); e.title = status.edge?.up ? 'Microsoft Edge voice, free: ' + prefs.edgeVoice : 'the Voice Engine is not running' }
+  }
+  // settings
+  const k = status.keys
+  $('#keyFile').textContent = k.file || 'no key file chosen'
+  $('#keyLine').textContent = k.count ? `${k.count} keys, key ${k.inUse} in use (…${k.last4})` + (k.left < k.count ? `, ${k.count - k.left} at the limit` : '')
+    : (k.file ? 'no Speechify key found in this file' : 'no Speechify key found')
+  const sel = $('#voiceSel')
+  const voices = status.engine.voices || []
+  sel.innerHTML = ''
+  for (const v of voices) sel.append(new Option(v, v, false, v === (prefs.voice || status.engine.current)))
+  if (!voices.length) sel.append(new Option('the Voice Engine is not running', ''))
+  for (const e of document.querySelectorAll('[data-model]')) e.classList.toggle('chosen', e.dataset.model === prefs.model)
+  // v10 (R8): the Edge voices, the picks first (Croatian among them), then every other one by language
+  const es = $('#edgeSel'), ev = status.edge?.voices || []
+  es.innerHTML = ''
+  for (const v of ev) es.append(new Option(v.label, v.name, false, v.name === prefs.edgeVoice))
+  if (!ev.length) es.append(new Option('the Voice Engine is not running', ''))
+  if (ev.length && !ev.some(v => v.name === prefs.edgeVoice)) es.append(new Option(prefs.edgeVoice, prefs.edgeVoice, false, true))
+  // v33: the footer's voice, for the engine in use (LIVE has one voice: Beatrice)
+  const fv = $('#footVoice')
+  fv.innerHTML = ''
+  if (prefs.engine === 'edge') for (const o of es.options) fv.append(new Option(o.text, o.value, false, o.selected))
+  else if (prefs.engine === 'local') for (const o of sel.options) fv.append(new Option(o.text, o.value, false, o.selected))
+  else fv.append(new Option('Beatrice', '', false, true))
+  fv.disabled = prefs.engine === 'live'
+  $('#edgeVer').textContent = status.edge?.version ? `edge-tts ${status.edge.version}` + (status.edge.repair ? ` · ${status.edge.repair}` : '') : ''
+  $('#cachePath').textContent = status.cache || ''
+  $('#cacheSize').textContent = mb(status.cacheBytes || 0)
+}
+const mb = n => n < 1e6 ? Math.round(n / 1e3) + ' KB' : (n / 1e6).toFixed(1) + ' MB'
+
+function setPref(k, v, quiet) {
+  if (k === 'engine') { st.edgeBack = null; st.edgeRetry = null }   // v43: his own choice ends a one-sentence stand-in
+  if (prefs[k] === v) return
+  const restart = !quiet && st.playing && (k === 'engine' || k === 'voice' || k === 'model' || (k === 'edgeVoice' && prefs.engine === 'edge'))
+  prefs[k] = v
+  ask({ type: 'setPrefs', prefs })
+  if (k === 'speed') { audio.playbackRate = v; st.clip = null; if (st.playing && st.loaded) ahead(st.idx) }   // v45: faster needs more made ahead
+  paint()
+  if (restart) playAt(st.idx)
+}
+
+// v45: the speed, step by step or from the one menu with the whole scale
+let speedMenu = null
+export function openSpeed() { speedMenu.open(SPEEDS.map(s => ({ label: label(s), value: s, on: s === prefs.speed })), s => setPref('speed', s)) }
+export function stepSpeed(d) { setPref('speed', next(prefs.speed, d)); return true }
+export function setSpeed(v) { const s = onScale(v); if (s == null) return false; setPref('speed', s); return true }
+
+async function refresh() {
+  const s = await ask({ type: 'status' })
+  if (s?.keys) status = s
+  paint()
+}
+
+export function settings(show = true) {
+  $('#settings').classList.toggle('show', show)
+  if (show) refresh()
+}
+
+export async function initSpeech(viewGetter, bookGetter, placeSaver) {
+  getView = viewGetter; getBook = bookGetter; savePlace = placeSaver
+  $('#readBtn').onclick = toggle
+  $('#prevSent').onclick = () => step(-1)
+  $('#nextSent').onclick = () => step(1)
+  speedMenu = flatList($('#speedWrap'), $('#speedBtn'))
+  $('#speedBtn').onclick = e => { e.stopPropagation(); speedMenu.shown ? speedMenu.close() : openSpeed() }
+  $('#slower').onclick = () => stepSpeed(-1)
+  $('#faster').onclick = () => stepSpeed(1)
+  for (const e of document.querySelectorAll('[data-engine]')) e.onclick = () => setPref('engine', e.dataset.engine)
+  for (const e of document.querySelectorAll('[data-model]')) e.onclick = () => setPref('model', e.dataset.model)
+  $('#voiceSel').onchange = e => setPref('voice', e.target.value)
+  flatSelect($('#voiceSel')); flatSelect($('#edgeSel')); flatSelect($('#footVoice'))
+  $('#footVoice').onchange = e => e.target.value && setPref(prefs.engine === 'edge' ? 'edgeVoice' : 'voice', e.target.value)
+  $('#edgeSel').onchange = e => e.target.value && setPref('edgeVoice', e.target.value)
+  $('#edgeSample').onclick = sample
+  $('#chooseKey').onclick = async () => { const k = await ask({ type: 'chooseKeyFile' }); if (k) status.keys = k; paint() }
+  $('#clearCache').onclick = async () => { const s = await ask({ type: 'clearCache' }); if (s?.keys) status = s; paint() }
+  $('#showCache').onclick = () => ask({ type: 'showCache' })
+  $('#settingsLink').onclick = () => settings(true)
+  $('#closeSettings').onclick = () => settings(false)
+  window.mantraRead = { toggle, settings, step, start }
+  const p = await ask({ type: 'getPrefs' })
+  if (p?.prefs) prefs = { ...prefs, ...p.prefs }
+  prefs.speed = onScale(prefs.speed) ?? 1
+  await refresh()
+}
+
+// v10 (R8): hear an Edge voice before choosing it: one sentence in its language, made and cached like any other
+async function sample() {
+  const v = $('#edgeSel').value
+  if (!v) return
+  if (st.playing) { st.playing = false; audio.pause(); paint() }
+  const hr = v.startsWith('hr-')
+  const text = hr ? 'Dobar dan. Ovo je glas koji će vam čitati knjigu.' : 'Hello. This is the voice that will read your book to you.'
+  const note = $('#edgeVer'), was = note.textContent
+  note.textContent = 'making the sample…'
+  const r = await ask({ type: 'sentence', text, engine: 'edge', voice: v, model: '', book: 'samples' })
+  note.textContent = r?.ok ? was : (r?.error || 'no answer')
+  if (!r?.ok) return
+  st.loaded = false; st.token++
+  if (nativeAudio) { audio.load(r.file, 1); audio.onended = null; audio.play().catch(() => {}) }
+}
+
+// v9 (R9): for the API door (reader.js window.mantraDoor)
+export function doorState() { return { playing: st.playing, engine: prefs.engine, voice: voiceOf(prefs.engine), model: prefs.model, speed: prefs.speed, sentence: st.idx, last_clip: st.lastClip ?? null, play_to_sound_ms: st.p2s ?? null, play_from: st.p2sFrom ?? null, events: events.slice(-30) } }
+export function setEngine(e) { if (!['live', 'local', 'edge'].includes(e)) return false; setPref('engine', e); return true }
+export function setVoice(v) { if (!v) return false; setPref(prefs.engine === 'edge' ? 'edgeVoice' : 'voice', v); return true }
+MAV_SPEECH_EOF
+cat > "$APPDIR/static/engine/speeds.js" << 'MAV_SPEEDS_EOF'
+// speeds.js (v45, Marko 23.12.2026: "up to the 4x speed step by step or quickly by ... one pop-up menu"): the ONE scale of
+// reading speeds. − / + (buttons, keys, the door's step) walk it; the menu on the speed shows it whole. app/Audio.swift plays up to 4.
+export const SPEEDS = [0.8, 0.9, 1, 1.1, 1.2, 1.4, 1.6, 1.8, 2, 2.2, 2.5, 2.8, 3, 3.2, 3.5, 3.8, 4]
+export const onScale = v => SPEEDS.find(s => Math.abs(s - v) < 0.001) ?? null
+export const label = v => v.toFixed(1) + '×'
+export function next(v, dir) {
+  const i = Math.max(0, SPEEDS.indexOf(onScale(v) ?? 1))
+  return SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, i + dir))]
+}
+MAV_SPEEDS_EOF
+cat > "$APPDIR/static/engine/scan.js" << 'MAV_SCAN_EOF'
+// scan.js (v4): a scanned book. The app (app/Scan.swift) gives every page as the Mac's OCR saw it (Apple Vision, or the
+// PDF's own text layer when the page has one): { w, h, lines: [{ t, x, y, w, h, words: [{ t, x, y, w, h }] }] } in the
+// picture's pixels, top-left origin. Here: the reading order (columns, two-page spreads), running headers, footers and page
+// numbers dropped when they repeat, hyphenated line ends joined for the voice, paragraphs. Then a foliate book object with
+// one section per page, in one of two views:
+//   page = the scanned picture itself, every word a transparent SVG <text> fitted to its box (select and copy work), and two
+//          layers under the words where speech.js draws the sentence band and the spoken word;
+//   text = the recognised words as paragraphs, with the normal highlight and font size.
+// Both views put the SAME text nodes in the same order, so speech.js cuts the same sentences in either.
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+const median = a => { if (!a.length) return 0; const b = [...a].sort((x, y) => x - y); return b[b.length >> 1] }
+
+// ---------- running headers, footers, page numbers ----------
+const PAGE_NO = /^[\s\-–—.|•·()[\]]*([0-9]{1,4}|[ivxlcdm]{1,7})[\s\-–—.|•·()[\]]*$/i
+const norm = t => t.toLowerCase().replace(/[^\p{L}]+/gu, '')
+const topBand = (p, l) => l.y + l.h / 2 < p.h * 0.12
+const bottomBand = (p, l) => l.y + l.h / 2 > p.h * 0.86          // v7: Trail Guide's footer sits at 0.89
+
+// the text at the top and the bottom of a page (to compare with its neighbours)
+function edges(p) {
+  const out = new Set()
+  const ls = p?.lines ?? []
+  if (!ls.length) return out
+  const mh = median(ls.map(l => l.h)) || 20
+  const top = Math.min(...ls.map(l => l.y)), bottom = Math.max(...ls.map(l => l.y + l.h))
+  // v7b: only the neighbour's outermost lines count (its figure label "Hamate" made p. 130's title vanish)
+  for (const l of ls) if ((topBand(p, l) && l.y - top < mh * 1.5) || (bottomBand(p, l) && bottom - (l.y + l.h) < mh * 1.5)) {
+    const n = norm(l.t); if (n.length >= 4) out.add(n)
+  }
+  return out
+}
+
+export function dropEdges(page, neighbours = []) {
+  const seen = new Set()
+  for (const n of neighbours) for (const e of edges(n)) seen.add(e)
+  const kept = [], dropped = []
+  // v7b: only the outermost lines can be a running header or footer (the list "Anterior / Middle / Posterior" under a title
+  // near the top was dropped because the next pages had the same words as figure labels)
+  const ls = page.lines, mh = median(ls.map(l => l.h)) || 20
+  const top = Math.min(...ls.map(l => l.y)), bottom = Math.max(...ls.map(l => l.y + l.h))
+  const outer = l => l.y - top < mh * 1.5 || bottom - (l.y + l.h) < mh * 1.5
+  for (const l of page.lines) {
+    // a big title repeated on the facing page ("Bony Landmark Trails") is a title, not a running header
+    const folio = bottomBand(page, l) && outer(l) && /^\d{1,4}\s+\S|\S\s+\d{1,4}$/.test(l.t.trim()) && l.t.trim().split(/\s+/).length <= 7
+    const edge = (topBand(page, l) || bottomBand(page, l)) && (PAGE_NO.test(l.t) || folio || (outer(l) && l.h < mh * 1.4))
+    // a short phrase with the page number at one end ("398 Trail Guide to the Body", "Shoulder & Arm 67") is a footer even
+    // when the neighbours cannot confirm it (index pages, whose last lines are long columns)
+    if (edge && (PAGE_NO.test(l.t) || seen.has(norm(l.t)) || folio)) dropped.push(l); else kept.push(l)
+  }
+  return { kept, dropped }
+}
+
+// ---------- reading order ----------
+const byY = (a, b) => {
+  const dy = (a.y + a.h / 2) - (b.y + b.h / 2)
+  return Math.abs(dy) < Math.min(a.h, b.h) * 0.5 ? a.x - b.x : dy
+}
+
+// the widest empty vertical gap near the middle of [x0, x1] that has text on both sides: the gutter between columns
+function findGap(lines, x0, x1) {
+  const span = x1 - x0
+  if (span <= 0) return null
+  const narrow = lines.filter(l => l.w < span * 0.62)
+  if (narrow.length < 6 || narrow.length < lines.length * 0.6) return null
+  const N = 240, bins = new Uint16Array(N)
+  for (const l of narrow) {
+    const a = Math.max(0, Math.floor((l.x - x0) / span * N)), b = Math.min(N - 1, Math.floor((l.x + l.w - x0) / span * N))
+    for (let k = a; k <= b; k++) bins[k]++
+  }
+  let best = null
+  for (let k = Math.floor(N * 0.25); k < Math.ceil(N * 0.75); k++) {
+    if (bins[k]) continue
+    let e = k; while (e + 1 < N && !bins[e + 1]) e++
+    let s = k; while (s - 1 >= 0 && !bins[s - 1]) s--
+    if (!best || e - s > best.e - best.s) best = { s, e }
+    k = e
+  }
+  if (!best || (best.e - best.s + 1) < N * 0.008) return null
+  const gap = x0 + (best.s + best.e + 1) / 2 / N * span
+  const left = narrow.filter(l => l.x + l.w <= gap).length, right = narrow.filter(l => l.x >= gap).length
+  return left >= 3 && right >= 3 ? gap : null
+}
+
+export function order(lines, x0, x1, depth = 0) {
+  const sorted = [...lines].sort(byY)
+  const gap = depth < 3 ? findGap(lines, x0, x1) : null
+  if (gap == null) return sorted
+  // a line across the gutter (a title over both columns) cuts the page into bands, read top to bottom
+  const out = []
+  let band = []
+  const flush = () => {
+    const L = band.filter(l => l.x + l.w / 2 < gap), R = band.filter(l => l.x + l.w / 2 >= gap)
+    out.push(...order(L, x0, gap, depth + 1), ...order(R, gap, x1, depth + 1))
+    band = []
+  }
+  for (const l of sorted) {
+    if (l.x < gap - 4 && l.x + l.w > gap + 4) { flush(); out.push(l) } else band.push(l)
+  }
+  flush()
+  return out
+}
+
+// ---------- v7 (R7, Trail Guide to the Body): pieces, blocks, labels, captions, XY order ----------
+// Marko, 19.12.2026: "Trail Guide Book ... is very challenging to be read ... check if it reads in logical order."
+// Found on its pages: (1) Vision joins a line of the left column and the line beside it in the right column into ONE line,
+// so no gutter was ever seen and the columns were read interleaved; (2) figure labels ("First rib (cut)") were read as text;
+// (3) a box under two columns was glued to the columns above it. Now: a line is cut where its words are far apart, the
+// pieces are stacked into blocks, small loose blocks without a sentence are labels (seen on the picture, not read),
+// "(0.27) ..." / "Figure 2.1 ..." blocks are captions ("Figure 0.27. ..."), and the blocks are read by an XY cut: a wide empty
+// band across the page first, then the gutter between columns, top to bottom inside each.
+const CAPTION = /^\(?\s*(?:fig(?:ure)?\.?\s*)?(\d{1,2}\.\d{1,3}[a-z]?)\)?\s*/i
+
+// v44 (Marko's poster of 23.12.2026: "it reads from one column to the other and coming back to the first"): columns set so
+// close that their lines touch leave no empty strip between them, and Vision joins two neighbours with an ordinary word gap.
+// What still shows the column is its LEFT EDGE: many lines start there, and the lines on its left end there. An edge is
+// { x, y0, y1 }: where it is, and from which to which height its column runs. Only columns of running text count (20 letters
+// a line), not a figure's labels or the cells of a table.
+function columnEdges(lines, mh) {
+  const ls = lines.filter(l => l.words?.length).sort((a, b) => a.x - b.x), out = []
+  if (ls.length < 10) return out
+  const mid = l => l.y + l.h / 2, isText = a => median(a.map(l => l.t.length)) >= 20
+  for (let i = 0; i < ls.length;) {
+    const own = ls.filter((l, k) => k >= i && l.x - ls[i].x <= mh)               // the lines that start here
+    const x = ls[i].x, y0 = Math.min(...own.map(mid)), y1 = Math.max(...own.map(mid))
+    const left = ls.filter(l => l.x < x - mh * 2 && mid(l) >= y0 && mid(l) <= y1)
+    const over = left.filter(l => l.x + l.w > x + mh * 0.5).length, end = left.length - over
+    if (own.length >= 5 && end >= 5 && over <= end * 0.25 && isText(own) && isText(left)) { out.push({ x, y0, y1 }); i += own.length } else i++
+  }
+  return out
+}
+
+function pieces(lines, mh, edges = []) {
+  const out = []
+  const starts = lines.map(l => l.x)
+  const at = (e, w) => w.x > e.x - mh * 0.3 && w.x < e.x + mh * 0.6
+  const beside = (e, my) => {
+    const near = lines.filter(n => n.words?.length && Math.abs(n.y + n.h / 2 - my) < mh * 2)
+    return near.some(n => n.x > e.x - mh * 0.3 && n.x <= e.x + mh) && !near.some(n => n.x < e.x - mh * 2 && n.x + n.w > e.x + mh * 0.6 && !n.words.some(w => at(e, w)))
+  }
+  for (const l of lines) {
+    const ws = l.words || []
+    if (!ws.length) continue
+    // v44: a line that starts where other lines start, and has a word exactly on the edge of a column running beside it, is
+    // two lines joined. In a paragraph as wide as the page a word can stand there by chance: then the lines right above or
+    // below run over the edge too, with no word on it, and nothing is cut
+    const my = l.y + l.h / 2, lined = starts.filter(x => Math.abs(x - l.x) < mh * 0.5).length >= 4
+    const cuts = !lined ? [] : edges.filter(e => l.x < e.x - mh * 2 && my >= e.y0 && my <= e.y1 && beside(e, my))
+    const onEdge = w => cuts.some(e => at(e, w))
+    let cur = [ws[0]]
+    const push = () => {
+      const x0 = Math.min(...cur.map(w => w.x)), y0 = Math.min(...cur.map(w => w.y))
+      const x1 = Math.max(...cur.map(w => w.x + w.w)), y1 = Math.max(...cur.map(w => w.y + w.h))
+      out.push({ t: cur.map(w => w.t).join(' '), x: x0, y: y0, w: x1 - x0, h: Math.max(l.h, y1 - y0) || l.h, words: cur })
+    }
+    for (let k = 1; k < ws.length; k++) {
+      const a = ws[k - 1], b = ws[k]
+      if (b.x - (a.x + a.w) > Math.max(mh * 1.15, l.h * 1.15) || onEdge(b)) { push(); cur = [b] } else cur.push(b)
+    }
+    push()
+  }
+  return out
+}
+
+// how wide a letter of a line is: a title's letters are wider than the body's, and unlike the OCR box height (drawn 40 px
+// tall on an ordinary line on pp. 106 and 213) this does not wobble
+const cw = l => l.w / Math.max(1, l.t.replace(/\s+/g, ' ').length)
+
+function blocks(ps, mh) {
+  const body = median(ps.filter(l => l.t.length >= 20).map(cw)) || median(ps.map(cw)) || 10
+  const sorted = [...ps].sort((a, b) => a.y - b.y || a.x - b.x)
+  const bs = []
+  for (const p of sorted) {
+    let best = null
+    for (const b of bs) {
+      const last = b.lines[b.lines.length - 1]
+      const gap = p.y - (last.y + last.h)
+      // overlapping boxes still follow on when the piece's middle is below the last line's middle (OCR boxes overlap)
+      if (gap > mh * 0.95 || (gap < -mh * 0.6 && p.y + p.h / 2 <= last.y + last.h / 2 + mh * 0.3)) continue
+      const ov = Math.min(p.x + p.w, last.x + last.w) - Math.max(p.x, last.x)
+      if (ov < Math.min(p.w, last.w) * 0.3 && Math.abs(p.x - last.x) > mh * 1.5) continue
+      // a title never joins the text under it; a title is short (an OCR box drawn too tall on a long line is not one)
+      const big = l => cw(l) > body * 1.3 && l.h > mh * 1.15 && l.words.length <= 8 && !/[.,;]$/.test(l.t.trim())
+      if (big(p) !== big(last)) continue
+      if (!best || gap < best.gap) best = { b, gap }
+    }
+    if (best) best.b.lines.push(p); else bs.push({ lines: [p] })
+  }
+  for (const b of bs) {
+    b.x = Math.min(...b.lines.map(l => l.x)); b.y = Math.min(...b.lines.map(l => l.y))
+    b.x1 = Math.max(...b.lines.map(l => l.x + l.w)); b.y1 = Math.max(...b.lines.map(l => l.y + l.h))
+    b.words = b.lines.reduce((n, l) => n + l.words.length, 0)
+  }
+  // v7b: a heading is big AND has something starting right under it at its left edge, unless it is very big (a chapter title);
+  // a slanted bold label in a drawing ("Pronator teres") has a tall box too, but nothing aligned under it
+  const pageTop = Math.min(...bs.map(b => b.y))
+  for (const b of bs) {
+    const h = median(b.lines.map(l => l.h)), c = median(b.lines.map(cw))
+    b.heading = b.lines.length <= 2 && c > body * 1.25 && h > mh * 1.15 && b.words <= 10
+      && (c > body * 2.2 || b.y - pageTop < mh || bs.some(t => t !== b && t.y - b.y1 > -mh * 0.5 && t.y - b.y1 < mh * 2 && Math.abs(t.x - b.x) < mh * 2))
+  }
+  for (const b of bs) {
+    const words = b.words
+    const text = b.lines.map(l => l.t).join(' ')
+    b.caption = CAPTION.test(b.lines[0].t) && /\d\.\d/.test(b.lines[0].t.slice(0, 12))
+    const heading = b.heading
+    const ends = /[.!?:;]["”’)]?$/.test(text.trim())
+    b.letters = /\p{L}{2}/u.test(text)
+    // three or more rows, left edges together, each starting with a capital: a list ("Extension / Triceps brachii / Anconeus")
+    const rows = b.lines.length >= 3 && b.lines.every(l => /^[\p{Lu}\d•(]/u.test(l.t.trim()) && Math.abs(l.x - b.lines[0].x) < mh * 0.5)
+    b.text = !b.caption && !heading && ((b.lines.length >= 2 && (words >= 12 || ends)) || rows)
+    b.label = !b.letters || (!b.caption && !heading && !rows && ((words <= 12 && !ends && words / b.lines.length < 5)
+      || (words <= 10 && b.lines.length <= 3 && !ends)
+      || (words <= 3 && b.lines.length === 1)))
+  }
+  // a short block right above or under real text in the same column is part of it (a list row, a subtitle), not a label;
+  // a label floats alone beside a picture
+  for (const b of bs) {
+    if (!b.label || !b.letters) continue
+    const w = b.x1 - b.x
+    b.label = !bs.some(t => (t.text || t.heading) && t !== b
+      && Math.min(b.x1, t.x1) - Math.max(b.x, t.x) >= w * 0.5
+      && Math.max(t.y - b.y1, b.y - t.y1) < mh * 1.5)
+  }
+  // v7b: a list is text: three or more short lines stacked with the same left edge and tight spacing (a contents list, the
+  // "Anterior / Middle / Posterior" under a title); and a short block right under a heading, aligned with it
+  const cand = bs.filter(b => b.letters && !b.text && !b.caption).sort((a, b) => a.y - b.y)
+  const used = new Set()
+  for (const b of cand) {
+    if (used.has(b)) continue
+    const chain = [b]
+    for (const c of cand) {
+      const last = chain[chain.length - 1]
+      if (c === last || used.has(c) || c.y <= last.y) continue
+      if (Math.abs(c.x - b.x) < mh && c.y - last.y1 >= -mh * 0.3 && c.y - last.y1 < mh * 1.6) chain.push(c)
+    }
+    // a contents list: every row has its page number to the right on the same line
+    const numbered = chain.every(c => c.lines.some(r => bs.some(n => !n.letters && n.lines.some(l => /\d/.test(l.t) && l.x > r.x + r.w
+      && Math.abs(l.y + l.h / 2 - (r.y + r.h / 2)) < mh * 0.6))))
+    // or the list starts right under a heading or text, aligned with it
+    const under = bs.some(t => (t.heading || t.text) && b.y - t.y1 > -mh * 0.5 && b.y - t.y1 < mh * 2 && Math.abs(b.x - t.x) < mh * 2.5)
+    if (chain.length >= 3 && (numbered || under)) chain.forEach(c => { c.label = false; c.list = true; used.add(c) })
+  }
+  // v7b: a short block on the left edge of a text column, close under (or over) the column's blocks, is in that column:
+  // the Action / Origin / Insertion / Nerve rows of every muscle page ("O Posterior iliac crest")
+  const inCol = new Set(bs.filter(b => b.text || b.list || (!b.label && !b.caption && b.letters && b.lines.length >= 2)))
+  for (let again = true; again;) {
+    again = false
+    for (const b of bs) {
+      if (!b.label || !b.letters || b.caption) continue
+      if ([...inCol].some(t => Math.abs(b.x - t.x) < mh * 2 && Math.max(b.y - t.y1, t.y - b.y1) < mh * 2.2)) {
+        b.label = false; b.list = true; inCol.add(b); again = true
+      }
+    }
+  }
+  for (let again = true; again;) {
+    again = false
+    for (const b of bs) {
+      if (!b.label || !b.letters) continue
+      if (bs.some(t => !t.label && (t.heading || t.list) && t !== b && b.y - t.y1 > -mh * 0.5 && b.y - t.y1 < mh * 1.5
+        && Math.abs(b.x - t.x) < mh * 1.5)) { b.label = false; b.list = true; again = true }
+    }
+  }
+  return bs
+}
+
+function bands(bs, mh) {
+  const ys = [...bs].sort((a, b) => a.y - b.y), out = []
+  let cur = [], reach = -1e9
+  for (const b of ys) {
+    if (cur.length && b.y - reach > mh * 2.2) { out.push(cur); cur = [] }
+    cur.push(b); reach = Math.max(reach, b.y1)
+  }
+  if (cur.length) out.push(cur)
+  return out
+}
+
+function xycut(bs, mh, edges = [], depth = 0) {
+  if (bs.length <= 1 || depth > 12) return bs
+  const ys = [...bs].sort((a, b) => a.y - b.y)
+  // 1. a wide empty band across everything: top part first
+  let reach = ys[0].y1
+  for (let k = 1; k < ys.length; k++) {
+    if (ys[k].y - reach > mh * 2.2) return [...xycut(ys.slice(0, k), mh, edges, depth + 1), ...xycut(ys.slice(k), mh, edges, depth + 1)]
+    reach = Math.max(reach, ys[k].y1)
+  }
+  // 2. a gutter: an x where no block lies, with text on both sides; a block across it (a title) cuts the band
+  const xs = [...bs].sort((a, b) => a.x - b.x)
+  let right = xs[0].x1
+  for (let k = 1; k < xs.length; k++) {
+    if (xs[k].x - right > mh * 0.8) return [...xycut(xs.slice(0, k), mh, edges, depth + 1), ...xycut(xs.slice(k), mh, edges, depth + 1)]
+    right = Math.max(right, xs[k].x1)
+  }
+  // 2b. v44: no empty strip, but the left edge of a column, and no block runs over it
+  for (const e of edges) {
+    const isR = b => b.x > e.x - mh * 0.3, L = bs.filter(b => !isR(b)), R = bs.filter(isR)
+    if (L.length && R.length && L.every(b => b.x1 < e.x + mh * 0.5)) return [...xycut(L, mh, edges, depth + 1), ...xycut(R, mh, edges, depth + 1)]
+  }
+  // 3. a block that spans the others (a title over columns): it and what is above it first, then the rest
+  for (let k = 1; k < ys.length; k++) {
+    const above = ys.slice(0, k), below = ys.slice(k)
+    if (Math.max(...above.map(b => b.y1)) <= Math.min(...below.map(b => b.y)) + mh * 0.3)
+      return [...xycut(above, mh, edges, depth + 1), ...xycut(below, mh, edges, depth + 1)]
+  }
+  return ys
+}
+
+// the lines of a page in reading order; each line knows when it ends a block (end) and whether it begins a caption
+export function readingOrder(page, kept) {
+  const mh = median(kept.map(l => l.h)) || 20
+  // a loose letter or two ("b", "a)") beside a list is its marker, never a line of its own (it broke the list on p. 59)
+  const edges = columnEdges(kept, mh)
+  const bs = blocks(pieces(kept, mh, edges).filter(p => !/^[\p{L}][.)]?$/u.test(p.t.trim())), mh)
+  // v44: on a page of columns, the band above all of them, clear of everything below it, is the page's header: what stands on
+  // the row of its title is a title too ("DUO - 2 configurations in 1" and "Solo" beside "Sound Life"), not a figure's label (a
+  // drawing at the top has labels on other rows too: then none of them is a title)
+  const head = edges.length ? bands(bs, mh)[0] : [], loose = head.filter(b => b.label && b.letters)
+  const titled = b => head.some(h => h.heading && Math.min(b.y1, h.y1) - Math.max(b.y, h.y) > (b.y1 - b.y) * 0.3)
+  if (loose.every(titled) && head.every(b => edges.every(e => b.y1 < e.y0))) for (const b of loose) b.label = false
+  // the page in wide bands first; in each band the text, and its captions after it (body text flows first)
+  const read = []
+  for (const band of bands(bs.filter(b => !b.label), mh)) {
+    const o = xycut(band, mh, edges)
+    read.push(...o.filter(b => !b.caption), ...o.filter(b => b.caption))
+  }
+  const out = []
+  for (const b of read) {
+    b.lines.sort((a, c) => a.y - c.y || a.x - c.x)
+    b.lines.forEach((l, k) => out.push(Object.assign(l, { end: k === b.lines.length - 1, caption: b.caption && k === 0 })))
+  }
+  return { lines: out, labels: bs.filter(b => b.label), blocks: read }
+}
+
+// ---------- words, separators, paragraphs ----------
+// every word: { t (as printed), say (what the voice gets), x, y, w, h, line, sep }; sep follows the word: ' ', '' or '\n'
+export function layout(page, neighbours = []) {
+  const { kept, dropped } = dropEdges(page, neighbours)
+  const { lines, labels } = readingOrder(page, kept.filter(l => l.words?.length))   // v7: blocks, labels out, XY order
+  const mh = median(lines.map(l => l.h)) || 20
+  const words = []
+  let prev = null
+  lines.forEach((l, li) => {
+    if (prev) {
+      const last = words[words.length - 1]
+      const gapY = l.y - (prev.y + prev.h)
+      const jumped = l.y + l.h / 2 < prev.y + prev.h / 2 - mh * 0.3 || l.x > prev.x + prev.w   // a new column or band
+      const indent = l.x - prev.x > mh * 0.6 && /[.!?:"”’)]$/.test(last.say)
+      const shortPrev = prev.w < l.w * 0.75                          // a heading, or the last line of a paragraph
+      const lower = /^\p{Ll}/u.test(l.words[0].t)
+      // v30 (R5): a sentence running from the foot of one column (the left page of a spread) to the top of the next
+      // is one sentence: no sentence end before the jump and a lower-case start after it
+      const carried = jumped && lower && !l.caption && !/[.!?:]["”’)\]]*$/.test(last.say)
+      if (!carried && (prev.end || jumped || gapY > mh * 0.8 || indent || shortPrev)) last.sep = '\n'
+      else if (/[A-Za-z\u00C0-\u024F][-\u00AC\u00AD]$/.test(last.say) && lower) {
+        last.say = last.say.slice(0, -1); last.sep = ''                                       // dra- / matically
+      } else last.sep = ' '
+    }
+    l.words.forEach((w, k) => words.push({ t: w.t, say: w.t, x: w.x, y: w.y, w: w.w, h: w.h, line: li, sep: k < l.words.length - 1 ? ' ' : '\n' }))
+    if (l.caption) {                                  // v7: "(0.27) Anterior view" is said "Figure 0.27. Anterior view"
+      const f = words[words.length - l.words.length], m = CAPTION.exec(l.t)
+      if (f && m && f.t.includes(m[1])) f.say = 'Figure ' + m[1] + '.'
+    }
+    prev = l
+  })
+  if (words.length) words[words.length - 1].sep = '\n'
+  return { words, dropped, labels, lines: lines.length }
+}
+
+// ---------- the two views ----------
+const STYLE_PAGE = `
+  html, body { margin: 0 !important; padding: 0 !important; }
+  svg.scan { display: block; width: 100%; height: auto; margin: 0 auto; }
+  svg.scan text { fill: transparent; white-space: pre; font-family: system-ui, -apple-system, sans-serif; cursor: text; }
+  svg.scan text::selection { fill: transparent; background: #e9853b66; }
+`
+const STYLE_TEXT = `
+  .pg { text-align: center; opacity: .45; font: 600 .7em ui-monospace, monospace; letter-spacing: .2em; margin: 1.2em 0 .6em; }
+  .pg::before { content: attr(data-n); }
+  .scanned-empty { opacity: .5; font-style: italic; text-align: center; }
+`
+
+export function pageHTML({ page, words, img, lang, n }) {
+  const W = page.w, H = page.h
+  let svg = `<svg class="scan" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">`
+    + `<image href="${esc(img)}" x="0" y="0" width="${W}" height="${H}"/>`
+    + `<g id="hl-sent" fill="#ffd93b" fill-opacity=".45"></g><g id="hl-word" fill="#e23b4e" fill-opacity=".55"></g>`
+  for (const w of words) {
+    const fs = Math.max(4, w.h * 0.78)
+    svg += `<text x="${w.x.toFixed(1)}" y="${(w.y + w.h * 0.8).toFixed(1)}" font-size="${fs.toFixed(1)}" textLength="${Math.max(1, w.w).toFixed(1)}"`
+      + ` lengthAdjust="spacingAndGlyphs" data-b="${w.x.toFixed(1)},${w.y.toFixed(1)},${w.w.toFixed(1)},${w.h.toFixed(1)}" data-l="${w.line}">`
+      + esc(w.say) + '</text>' + w.sep
+  }
+  svg += '</svg>'
+  return `<!DOCTYPE html><html lang="${esc(lang)}"><head><meta charset="utf-8"><title>${n}</title><style>${STYLE_PAGE}</style></head>`
+    + `<body class="scan">${svg}</body></html>`
+}
+
+export function textHTML({ words, lang, n }) {
+  let body = `<div class="pg" data-n="${n}"></div><p>`
+  for (const w of words) body += esc(w.say) + (w.sep === '\n' ? '</p>\n<p>' : w.sep)
+  body += '</p>'
+  if (!words.length) body += `<p class="scanned-empty"></p>`
+  return `<!DOCTYPE html><html lang="${esc(lang)}"><head><meta charset="utf-8"><title>${n}</title><style>${STYLE_TEXT}</style></head>`
+    + `<body>${body.replace(/<p><\/p>\n?/g, '')}</body></html>`
+}
+
+// ---------- the book foliate opens ----------
+// getPage(i) -> the page as recognised (waits for the OCR); peek(i) -> the page if it is already recognised, else null;
+// image(i) -> a URL of the page picture (blob)
+export function makeScanBook({ count, title, lang, view, getPage, peek, image }) {
+  const urls = new Map()
+  const html = async i => {
+    const page = await getPage(i)
+    if (!page) throw new Error(`page ${i + 1} could not be read`)
+    const near = (await Promise.all([i - 2, i - 1, i + 1, i + 2].filter(k => k >= 0 && k < count).map(peek))).filter(Boolean)
+    const { words } = layout(page, near)
+    return view === 'text' ? textHTML({ words, lang, n: i + 1 })
+      : pageHTML({ page, words, img: await image(i), lang, n: i + 1 })
+  }
+  const sections = Array.from({ length: count }, (_, i) => ({
+    id: String(i), linear: 'yes', size: 4000,
+    load: async () => {
+      const u = URL.createObjectURL(new Blob([await html(i)], { type: 'text/html' }))
+      urls.set(i, u)
+      return u
+    },
+    unload: () => { const u = urls.get(i); if (u) { URL.revokeObjectURL(u); urls.delete(i) } },
+    createDocument: async () => new DOMParser().parseFromString(await html(i), 'text/html'),
+  }))
+  return {
+    metadata: { title, language: lang },
+    rendition: { layout: 'reflowable' },
+    dir: 'ltr',
+    sections,
+    toc: sections.map((s, i) => ({ label: 'Page ' + (i + 1), href: s.id })),
+    resolveHref: href => ({ index: Math.max(0, Math.min(count - 1, parseInt(href, 10) || 0)), anchor: () => 0 }),
+    splitTOCHref: href => [href, null],
+    getTOCFragment: () => null,
+    isExternal: () => false,
+  }
+}
+
+// ---------- the highlight on a scanned page (speech.js calls this instead of CSS highlights) ----------
+// sentence: one band per printed line, from the first to the last of its words in the range; word: a block per box
+export function scanLight(doc, name, r) {
+  const g = doc.getElementById(name === 'mantra-word' ? 'hl-word' : 'hl-sent')
+  if (!g) return false
+  g.replaceChildren()
+  if (!r) return true
+  const ns = 'http://www.w3.org/2000/svg'
+  const boxes = new Map()
+  for (const t of doc.querySelectorAll('svg.scan text')) {
+    const node = t.firstChild
+    if (!node) continue
+    let hit = false
+    try { hit = r.intersectsNode(node) && !(r.endContainer === node && r.endOffset === 0) && !(r.startContainer === node && r.startOffset >= node.length) } catch {}
+    if (!hit) continue
+    const [x, y, w, h] = t.dataset.b.split(',').map(Number)
+    const k = name === 'mantra-word' ? boxes.size : t.dataset.l
+    const b = boxes.get(k)
+    if (!b) boxes.set(k, { x0: x, y0: y, x1: x + w, y1: y + h })
+    else { b.x0 = Math.min(b.x0, x); b.y0 = Math.min(b.y0, y); b.x1 = Math.max(b.x1, x + w); b.y1 = Math.max(b.y1, y + h) }
+  }
+  for (const b of boxes.values()) {
+    const pad = (b.y1 - b.y0) * 0.12
+    const e = doc.createElementNS(ns, 'rect')
+    e.setAttribute('x', (b.x0 - pad).toFixed(1)); e.setAttribute('y', (b.y0 - pad).toFixed(1))
+    e.setAttribute('width', (b.x1 - b.x0 + 2 * pad).toFixed(1)); e.setAttribute('height', (b.y1 - b.y0 + 2 * pad).toFixed(1))
+    e.setAttribute('rx', (pad).toFixed(1))
+    g.append(e)
+  }
+  return true
+}
+MAV_SCAN_EOF
+cat > "$APPDIR/static/engine/flatselect.js" << 'MAV_FLATSELECT_EOF'
+// flatselect.js (v14, R10): ONE flat dropdown for every choice in the reader (rule no-serif-no-glass, Marko 19.12.2026: "Serif
+// fonts ... and this glass 3D look. Ban it completely."). The App Audio Mixer's dropdown is the model: the chosen name in the
+// kit's sans with a small chevron, no bezel, no system pop-up; the list a flat dark panel, a checkmark on the chosen one.
+// The <select> stays in the page, hidden, as the value: code that fills it, reads .value or listens to 'change' is unchanged.
+const lists = new Set()
+export function closeAll() { for (const l of lists) l.close() }
+document.addEventListener('click', closeAll)
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAll() })
+
+// a flat list under `anchor`: rows [{label, value, on}] or 'line'; pick(value) when one is clicked
+export function flatList(wrap, anchor) {
+  const box = document.createElement('div')
+  box.className = 'fl-list'; box.dataset.noDrag = ''
+  wrap.append(box)
+  const me = {
+    box,
+    open(rows, pick) {
+      closeAll()
+      box.replaceChildren(...rows.map(r => {
+        if (r === 'line') return document.createElement('hr')
+        const d = document.createElement('div')
+        d.innerHTML = '<b></b><span></span>'
+        d.firstChild.textContent = r.on ? '✓' : ''
+        d.lastChild.textContent = r.label
+        d.onclick = e => { e.stopPropagation(); me.close(); pick(r.value) }
+        return d
+      }))
+      box.classList.remove('up'); box.style.maxHeight = ''; box.classList.add('show'); anchor.classList.add('open')
+      // the room it has: inside the Settings card (which scrolls) or the window; below if it fits, else the larger side
+      const a = anchor.getBoundingClientRect(), c = anchor.closest('.mp-card')?.getBoundingClientRect()
+      const top = Math.max(0, c ? c.top : 0), bottom = Math.min(window.innerHeight, c ? c.bottom : window.innerHeight)
+      const below = bottom - a.bottom - 12, above = a.top - top - 12, need = box.scrollHeight
+      const up = need > below && above > below
+      if (up) box.classList.add('up')
+      box.style.maxHeight = Math.max(120, Math.min(window.innerHeight * 0.5, up ? above : below)) + 'px'
+      const on = box.querySelector('div b:not(:empty)')?.parentElement          // the chosen row in view, the card not moved
+      if (on) box.scrollTop = Math.max(0, on.offsetTop - box.clientHeight / 2)
+    },
+    close() { box.classList.remove('show'); anchor.classList.remove('open') },
+    get shown() { return box.classList.contains('show') },
+  }
+  lists.add(me)
+  return me
+}
+
+export function flatSelect(sel) {
+  if (!sel || sel.dataset.flat) return
+  sel.dataset.flat = '1'
+  sel.hidden = true
+  const wrap = document.createElement('span'); wrap.className = 'fl-wrap'
+  const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'fl-btn'
+  btn.innerHTML = '<span class="fl-name"></span><span class="fl-chev">⌄</span>'
+  sel.after(wrap); wrap.append(btn)
+  const list = flatList(wrap, btn)
+  const label = () => { btn.firstChild.textContent = sel.selectedOptions[0]?.textContent || sel.options[0]?.textContent || '' }
+  new MutationObserver(label).observe(sel, { childList: true, subtree: true, attributes: true })
+  sel.addEventListener('change', label)
+  // code that sets sel.value itself (reader.js puts the OCR language back) repaints the name too
+  const d = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')
+  Object.defineProperty(sel, 'value', { get() { return d.get.call(this) }, set(v) { d.set.call(this, v); label() } })
+  btn.onclick = e => {
+    e.stopPropagation()
+    if (list.shown) return list.close()
+    const rows = [...sel.options].map(o => ({ label: o.textContent, value: o.value, on: o.value === sel.value }))
+    list.open(rows, v => { sel.value = v; label(); sel.dispatchEvent(new Event('change', { bubbles: true })) })
+  }
+  label()
+  return { btn, label }
+}
+MAV_FLATSELECT_EOF
 cat > "$APPDIR/static/marked.umd.js" << 'MARKEDEOF'
 /**
  * marked v18.0.10 - a markdown parser

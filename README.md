@@ -52,6 +52,14 @@ connection leaves the working copy alone.
 Nothing new is required beyond what v26 already needed — Python, Flask,
 edge-tts, ffmpeg. The entire Speechify side is standard library.
 
+## v3.52, macOS only: the Ebook Reader engine
+
+On the Mac, reading aloud is the speech engine of Ebook Reader (Mantra): `static/engine/*.js` are that app's files,
+unchanged. `voice_host.py` answers its messages (LIVE = Speechify, Edmund or Beatrice; EDGE and LOCAL = the house voice
+API 127.0.0.1:8837), `engine_host.js` is its player, `ma_voice.js` shows it our text. New engine version: copy the four
+files again and run `python3 tests/engine_test.py`. The Termux installer still has the old engine; what follows below
+about engines, pauses, export and offline is about Termux.
+
 ## v3
 
 **Pinch the text to resize it.** Two fingers anywhere in the reading area
