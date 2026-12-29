@@ -8,6 +8,22 @@ a bug.
     install   3sh_i_ma_reader_v3_termux.sh
     edition   v3
 
+## v3.53: the silent reading and the slow start (29.12.2026, Termux edition)
+
+Marko: it "selects each word like it's reading with voice, but it's silent. Then it starts to read with the voice".
+- **Silent words:** the page's word clock ran on wall time from the press of play, also while the clip was still being
+  made. It now moves only when `currentTime` moves (`clkSample`), online and offline. No sound yet = resting look and
+  "Making the voice…". Test: `node tests/clock_test.js`.
+- **Slow start, ours:** opening a text asked for four sentences at once, each twice; measured, sentence 1 came after 33 s,
+  behind 2, 3 and 4. Now a queue: three at a time, nearest first, times after the clip, six sentences ahead, starting
+  where the text was left. The silence map (0.5 to 2 s a sentence) fed only the removed word pause and is measured for
+  exports only. The daily pip look waits three minutes.
+- **Slow start, Microsoft's:** single Edge voices have slow spells. 29.12. Gabrijela took 6 to 18 s a sentence while
+  Srećko and Sonia took about 2, on the same line. Concurrency was tested and is not the cause. `synth_unit` opens a
+  second connection after about 2.5 s and gives up after about 25 s, so one bad connection no longer changes the voice.
+- Measured in Chrome on the phone, Srećko: first sound 2.9 s after pasting, no silent word. With the sound held back 4 s:
+  v3.51 lit all 17 words silently, v3.53 none.
+
 ## Word timings for the phone's subtitle (7.11.2026)
 
 `/api/say` with `"words": true` in the JSON adds two headers to the audio reply: `X-Text` (base64 of the text spoken)

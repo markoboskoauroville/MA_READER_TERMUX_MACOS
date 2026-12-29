@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 ###############################################################################
-# MA READER TERMUX  (Edge / Speechify)  -  installer for Termux   edition: v3.51
+# MA READER TERMUX  (Edge / Speechify)  -  installer for Termux   edition: v3.53
 #
 # repo: MA_READER_TERMUX_MACOS
 #
@@ -384,7 +384,7 @@ logo() {   # six row colours, top light to bottom ember
 }
 banner_fire() {
   logo "$GLOW" "$GOLD" "$AMBER" "$FLAME" "$EMBER" "$COAL"
-  printf '   %sR E A D E R%s  %sv3.51%s\n' "$KEY" "$OFF" "$VIOLET" "$OFF"
+  printf '   %sR E A D E R%s  %sv3.53%s\n' "$KEY" "$OFF" "$VIOLET" "$OFF"
   printf '   %sFire | the Word, the MA ecosystem%s\n\n' "$DIM" "$OFF"
 }
 banner_ash() {
@@ -1819,13 +1819,9 @@ def refine_unit_json(mp3_path, json_path):
                           ensure_ascii=False)
             except Exception:
                 pass
-    if "sil" not in tok:
-        tok["sil"] = measure_silence(mp3_path)
-        try:
-            json.dump(tok, open(json_path, "w", encoding="utf-8"),
-                      ensure_ascii=False)
-        except Exception:
-            pass
+    # The silence map is no longer measured here (v3.53): it cost 0.5 to 2 s of
+    # every new sentence and only the removed word pause ever read it. An
+    # export still measures its own.
     # "pcm2" is the v23 two-band backtracked engine. Clips measured by the
     # older "pcm" engine are re-measured exactly once, here, on first touch and
     # without re-synthesising anything; after that this returns immediately, so
@@ -1845,7 +1841,7 @@ def refine_unit_json(mp3_path, json_path):
     # Found in the cache, not in the code: 205 of the 459 clips that had ever
     # been whisper-timed were sitting there stamped pcm2 with wt_tried set.
     if tok.get("engine") in ("pcm2", "edge2", "whisper",
-                             "speechify", "speechify-pcm"):
+                             "speechify", "speechify-pcm", "google-pcm"):
         return
     tokens = tok.get("tokens") or []
     ref, dur, changed = refine_tokens(mp3_path, tokens)
@@ -1875,41 +1871,81 @@ def _communicate(edge_tts, text, voice):
     except TypeError:
         return edge_tts.Communicate(text, voice)
 
+EDGE_HEDGE = 2.5      # seconds before the same sentence is asked for a second time
+EDGE_TRIES = 4        # connections one sentence may use, the first included
+EDGE_LIMIT = 25.0     # seconds after which another engine reads it. Long on
+                      # purpose: 29.12.2026 one voice (Gabrijela) took 6 to 18 s
+                      # a sentence while the others took 2, and giving up at 12
+                      # changed the voice in the middle of the text
+
 def synth_unit(text, voice, mp3_path, json_path):
     try:
         import edge_tts
     except Exception:
         return "edge-tts not installed"
 
+    # A SECOND LINE WHEN THE FIRST ONE HANGS (v3.53).
+    # Measured 29.12.2026 on this phone: most sentences arrive in 1.3 to 2 s,
+    # but about one connection in five sits silent for 5 to 14 s, or is closed
+    # by the service after 12, whether one is open or four. Waiting for it was
+    # the long silence before the reading. So if a sentence is not finished
+    # after EDGE_HEDGE seconds the same one is asked for again beside it, and
+    # whichever finishes first is the clip.
+    async def one():
+        bounds, audio = [], bytearray()
+        async for ch in _communicate(edge_tts, text, voice).stream():
+            if ch["type"] == "audio":
+                audio += ch["data"]
+            elif ch["type"] == "WordBoundary":
+                bounds.append({"t": ch["offset"] / 1e7,
+                               "d": ch["duration"] / 1e7, "w": ch["text"]})
+        if not audio:
+            raise RuntimeError("no audio")
+        return bytes(audio), bounds
+
     async def go():
-        bounds = []
-        com = _communicate(edge_tts, text, voice)
-        with open(mp3_path + ".part", "wb") as f:
-            async for ch in com.stream():
-                if ch["type"] == "audio":
-                    f.write(ch["data"])
-                elif ch["type"] == "WordBoundary":
-                    bounds.append({"t": ch["offset"] / 1e7,
-                                   "d": ch["duration"] / 1e7, "w": ch["text"]})
-        return bounds
+        # a long sentence honestly takes longer: do not double it for that
+        hedge = EDGE_HEDGE + len(text) / 200.0
+        end = time.time() + EDGE_LIMIT + len(text) / 40.0
+        running, started, last = set(), 0, RuntimeError("Edge did not answer in time")
+        try:
+            while time.time() < end:
+                if started < EDGE_TRIES:
+                    running.add(asyncio.ensure_future(one())); started += 1
+                if not running:
+                    break
+                wait = hedge if started < EDGE_TRIES else end - time.time()
+                done, running = await asyncio.wait(
+                    running, timeout=max(0.05, min(wait, end - time.time())),
+                    return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t.exception() is None:
+                        return t.result()
+                    last = t.exception()
+                    if "403" in str(last) or "401" in str(last):
+                        raise last              # refused: asking again is no help
+                if done:
+                    await asyncio.sleep(0.3)
+            raise last
+        finally:
+            for t in running:
+                t.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
     loop = asyncio.new_event_loop()
     try:
-        bounds = loop.run_until_complete(go())
+        audio, bounds = loop.run_until_complete(go())
     except Exception as e:
-        try:
-            os.remove(mp3_path + ".part")
-        except Exception:
-            pass
         edge_refused(e)
         return "TTS failed: %s" % e
     finally:
         loop.close()
     try:
-        if not os.path.getsize(mp3_path + ".part"):
-            return "no audio"
-    except Exception:
-        return "no audio"
-    os.replace(mp3_path + ".part", mp3_path)
+        with open(mp3_path + ".part", "wb") as f:
+            f.write(audio)
+        os.replace(mp3_path + ".part", mp3_path)
+    except Exception as e:
+        return "could not write the clip: %s" % e
     # best estimate of the clip length: end of the last timed word. This anchors
     # the highlight sweep so the final word releases at the right moment.
     total = 0.0
@@ -1950,7 +1986,7 @@ def synth_unit(text, voice, mp3_path, json_path):
             if dur > 0:
                 total = dur
     json.dump({"tokens": tokens, "bounds": bounds, "total": total,
-               "engine": engine, "sil": measure_silence(mp3_path)},
+               "engine": engine},
               open(json_path, "w", encoding="utf-8"), ensure_ascii=False)
     return ""
 
@@ -3530,7 +3566,7 @@ def synth_unit_speechify(text, voice_id, mp3_path, json_path):
         if t.get("d", 0.0) > total:
             total = t["d"]
     json.dump({"tokens": tokens, "bounds": [], "total": round(total, 3),
-               "engine": engine, "sil": measure_silence(mp3_path)},
+               "engine": engine},
               open(json_path, "w", encoding="utf-8"), ensure_ascii=False)
     return ""
 
@@ -3589,10 +3625,15 @@ def edge_heal(reason, min_gap):
     restart. A clip being streamed at that moment keeps the old module."""
     global _heal_next
     now = time.time()
-    if now < _heal_next and min_gap >= 86400:
+    daily = min_gap >= 86400
+    if now < _heal_next and daily:
         return
+    if daily:
+        _heal_next = now + 86400
     def run():
         global _heal_next
+        if daily:
+            time.sleep(180)     # never beside the first sentences of the day
         if not _heal_lock.acquire(blocking=False):
             return
         try:
@@ -3696,7 +3737,7 @@ def synth_unit_google(text, locale, mp3_path, json_path):
         if t.get("d", 0.0) > total:
             total = t["d"]
     json.dump({"tokens": tokens, "bounds": [], "total": round(total, 3),
-               "engine": "google-pcm", "sil": measure_silence(mp3_path)},
+               "engine": "google-pcm"},
               open(json_path, "w", encoding="utf-8"), ensure_ascii=False)
     return ""
 
@@ -3718,14 +3759,7 @@ def synth_as(eng, sent, vkey, mp3, js):
         else:
             voice = VOICE_BY_VKEY["hrF" if lang == "hr" else "ukF"][0]
         err = synth_unit(sent, voice, mp3, js)
-        if err and "403" not in err:
-            # One blip on the line is not an outage. 31.10.2026 a single
-            # dropped connection sent the next three Croatian sentences to
-            # Google for two minutes; asking once more keeps Edge reading.
-            time.sleep(0.5)
-            err = synth_unit(sent, voice, mp3, js)
-            if not err:
-                _down.pop("edge", None)
+        # one blip on the line is not an outage: synth_unit itself asks again
         return err, True
     if eng == "speechify":
         try:
@@ -5530,6 +5564,12 @@ if __name__ == "__main__":
     else:
         PORT = _pick_port(HOST, BASE_PORT)
     _write_port(PORT)
+    def _warm():                # a second of the first sentence, paid now
+        try:
+            import edge_tts     # noqa: F401
+        except Exception:
+            pass
+    threading.Thread(target=_warm, daemon=True).start()
     interactive = (sys.stdin.isatty()
                    and os.environ.get("MA_NO_KEYS") != "1")
     if interactive:
@@ -6678,7 +6718,7 @@ body.fullread .reader-scroll{position:fixed; inset:0; max-height:none;
   <section class="view hidden" id="helpView">
     <div class="help">
       <h2>How MA Reader works</h2>
-      <p class="sub">MA Reader <span id="appVer">v3.51 &middot; Edge / Speechify</span></p>
+      <p class="sub">MA Reader <span id="appVer">v3.53 &middot; Edge / Speechify</span></p>
       <p class="lead">MA Reader turns any text into speech and lights up each
         word as it is spoken. There are two ways to read.</p>
 
@@ -7104,25 +7144,37 @@ function curOffsetSec(){ return (ST.wordoffsets[ST.vkey]||0)/1000; }
    time multiplied by the playback rate, and when a fresh currentTime arrives we
    ease toward it (or snap on a seek). This yields glassy, karaoke-smooth motion
    that stays locked to the audio. */
-const CLK = { pred: 0, lastWall: 0, lastObs: -1, ready: false, lastWord: -2 };
-function clockReset(t){
-  CLK.pred = t || 0; CLK.lastWall = (performance.now ? performance.now() : Date.now());
-  CLK.lastObs = -1; CLK.ready = true; CLK.lastWord = -2;
+/* THE CLOCK RUNS ONLY WHILE THE SOUND RUNS (v3.53). It used to free-run from
+   the moment play was pressed, so while the first clip was still being made
+   the red word walked through the whole sentence in silence, and jumped back
+   when the voice came. Now it stands still until currentTime has really moved,
+   and it stops again if currentTime stops for longer than CLOCK_HOLD. */
+const CLOCK_HOLD = 500;                                /* ms without a new currentTime */
+const wallNow = () => (performance.now ? performance.now() : Date.now());
+function mkClock(){ return { pred:0, lastWall:0, lastObs:0, movedAt:-1e9, moved:false, ready:false, lastWord:-2 }; }
+function clkReset(c, t){
+  c.pred = t || 0; c.lastWall = wallNow(); c.lastObs = t || 0;
+  c.movedAt = -1e9; c.moved = false; c.ready = true;
 }
-function clockSample(observed, rate, playing){
-  const now = (performance.now ? performance.now() : Date.now());
-  if(!CLK.ready){ clockReset(observed); return CLK.pred; }
-  const dt = (now - CLK.lastWall) / 1000; CLK.lastWall = now;
-  if(playing) CLK.pred += dt * (rate || 1);          // free-run between updates
-  if(observed !== CLK.lastObs){                        // a real currentTime tick
-    CLK.lastObs = observed;
-    const err = observed - CLK.pred;
-    if(Math.abs(err) > 0.35) CLK.pred = observed;      // seek / big drift: snap
-    else CLK.pred += err * 0.5;                        // otherwise ease halfway
+function clkSample(c, observed, rate, playing){
+  const now = wallNow();
+  if(!c.ready) clkReset(c, observed);
+  const dt = (now - c.lastWall) / 1000, before = c.pred; c.lastWall = now;
+  const fresh = observed !== c.lastObs;                /* a real currentTime tick */
+  if(fresh){ c.lastObs = observed; c.movedAt = now; c.moved = true; }
+  if(playing && now - c.movedAt < CLOCK_HOLD) c.pred += dt * (rate || 1);
+  if(fresh){
+    const err = observed - c.pred;
+    if(Math.abs(err) > 0.35) c.pred = observed;        /* seek / big drift: snap */
+    else c.pred = Math.max(before, c.pred + err * 0.5); /* otherwise ease halfway, but a word
+                                                          already lit is never taken back */
   }
-  if(CLK.pred < 0) CLK.pred = 0;
-  return CLK.pred;
+  if(c.pred < 0) c.pred = 0;
+  return c.pred;
 }
+const CLK = mkClock();
+function clockReset(t){ clkReset(CLK, t); CLK.lastWord = -2; }
+function clockSample(observed, rate, playing){ return clkSample(CLK, observed, rate, playing); }
 function applySync(){
   const ms = ST.wordoffsets[ST.vkey]||0;
   const r = document.querySelector("#syncRange"); if(r) r.value = ms;
@@ -8621,7 +8673,7 @@ function renderDoc(){
     MD.mapped = (typeof ST.spoken === "string" && ST.spoken === pre.spoken);
     while(pre.root.firstChild) doc.appendChild(pre.root.firstChild);
     doc.classList.add("md");
-    prefetch(0); prefetch(1); prefetch(2);
+    prefetchAhead(ST.idx - 1);      /* from where the reading will start */
     return;
   }
   doc.classList.remove("md");
@@ -8637,7 +8689,7 @@ function renderDoc(){
     doc.appendChild(span);
   });
   // start synthesising the opening sentences straight away
-  prefetch(0); prefetch(1); prefetch(2);
+  prefetchAhead(ST.idx - 1);      /* from where the reading will start */
 }
 function sentEl(i){ return $(`#doc .sent[data-i="${i}"]`); }
 
@@ -8756,6 +8808,15 @@ function updateCounter(){
   $("#barFill").style.width = (n? ((ST.idx)/(n))*100 : 0) + "%";
 }
 
+/* No sound yet: the sentence keeps its resting look and the line below says
+   why. The bright band and the red word come with the voice, not before it. */
+let waitFrom = 0, waiting = false;
+function voiceWait(on){
+  if(on === waiting) return;
+  waiting = on;
+  if(on){ highlight(ST.idx, true); setStatus("Making the voice\u2026"); }
+  else if(ST.playing){ highlight(ST.idx, false); setStatus(""); }
+}
 function follow(){
   rafId = null;
   if(!ST.playing){ return; }
@@ -8766,7 +8827,8 @@ function follow(){
      stopped it dead inside a quiet, and the clock has to be told which. */
   const wf = wordGap(WG, el, silCache.get(ST.idx), ()=>ST.playing);
   const mt = clockSample(el.currentTime || 0, ST.speed * wf, wf !== 0);
-  if(ST.wordhl){ highlightWordAt(ST.idx, mt); }
+  voiceWait(!CLK.moved && !el.ended && wallNow() - waitFrom > 300);
+  if(ST.wordhl && CLK.moved){ highlightWordAt(ST.idx, mt); }
   /* Hand the sentence over ourselves instead of waiting for the browser to
      fire 'ended'. That event arrives late and by an amount that varies clip
      to clip, and it was a real part of the stutter: by the time it landed,
@@ -8800,12 +8862,13 @@ function follow(){
    fetched body is kept as a blob URL: setting src on it touches no network and
    no disk at all. Three sentences are held ready at all times, and the ones
    far behind are released so a long text does not accumulate every clip. */
-const PREFETCH_AHEAD = 3;       // sentences kept fetched ahead of the one playing
+const PREFETCH_AHEAD = 6;       // sentences kept fetched ahead of the one playing: a slow voice hides behind them
 const HANDOFF_LEAD = 0.04;      // cross to the next clip this early, in seconds
 const warmed = new Map();       // "tid/vkey/idx" -> promise, so we ask only once
 const clipUrls = new Map();     // "tid/vkey/idx" -> blob: URL of the finished mp3
 function warmKey(i){ return ST.tid+"/"+ST.vkey+"/"+i; }
 function clearWarm(){
+  warmGen++; warmQ.forEach(j=>j.res(null)); warmQ = [];
   warmed.clear();
   clipUrls.forEach(u=>{ try{ URL.revokeObjectURL(u); }catch(e){} });
   clipUrls.clear();
@@ -8815,34 +8878,48 @@ function clipSrc(i){
   const k = warmKey(i);
   return clipUrls.has(k) ? clipUrls.get(k) : audioUrl(i);
 }
+/* THREE AT A TIME, THE NEAREST FIRST (v3.53). Opening a text used to ask for four
+   sentences at once and for the times of each beside them, and the phone made
+   them all together: measured, the FIRST sentence came after 33 seconds,
+   behind the second, third and fourth. The times are asked for after the clip
+   is there, because asking for them makes the clip too. */
+const WARM_WIDTH = 3;
+let warmQ = [], warmBusy = 0, warmGen = 0;
+function warmPump(){
+  while(warmBusy < WARM_WIDTH && warmQ.length){
+    const far = j => (j.i >= ST.idx) ? j.i - ST.idx : 1000 + ST.idx - j.i;
+    warmQ.sort((x,y)=> far(x) - far(y));
+    const j = warmQ.shift(), done = ()=>{ warmBusy--; warmPump(); };
+    warmBusy++;
+    api(audioUrl(j.i))
+      .then(r => r.ok ? r.blob() : null)
+      .then(b => {
+        if(j.gen !== warmGen){ j.res(null); return; }     /* another voice by now */
+        if(!b){ warmed.delete(j.k); j.res(null); return; }
+        const u = URL.createObjectURL(b);
+        clipUrls.set(j.k, u);
+        // it may have landed after we tried to arm it; arm it now that it is here
+        if(armWanted === j.i && armed.idx !== j.i) armNext(ST.idx);
+        j.res(u);
+      })
+      .catch(()=>{ if(j.gen === warmGen) warmed.delete(j.k); j.res(null); })
+      .then(done, done);
+  }
+}
 function warmUnit(i){
   if(i<0 || i>=ST.sentences.length || !ST.tid) return Promise.resolve();
   const k = warmKey(i);
   if(warmed.has(k)) return warmed.get(k);
-  const p = api(audioUrl(i))
-    .then(r => r.ok ? r.blob() : null)
-    .then(b => {
-      if(!b) return null;
-      const u = URL.createObjectURL(b);
-      clipUrls.set(k, u);
-      // it may have landed after we tried to arm it; arm it now that it is here
-      if(armWanted === i && armed.idx !== i) armNext(ST.idx);
-      return u;
-    })
-    .catch(()=>{ warmed.delete(k); return null; });
-  warmed.set(k, p);
+  const p = new Promise(res => warmQ.push({i:i, k:k, gen:warmGen, res:res}));
+  warmed.set(k, p); warmPump();
   return p;
 }
 function prefetch(i){
   if(i<0 || i>=ST.sentences.length) return;
-  if(!boundsCache.has(i)){
-    api(boundsUrl(i)).then(r=>r.ok?r.json():{tokens:[]})
-      .then(d=>{ fbNote(d); boundsCache.set(i,(d&&d.tokens)||[]);
-                 silCache.set(i,(d&&d.sil)||[]); }).catch(()=>{});
-  }
-  warmUnit(i);
+  const gen = warmGen;
+  warmUnit(i).then(u => { if(u && gen === warmGen && !boundsCache.has(i)) loadBounds(i); });
 }
-/* keep three sentences ready while the current one plays */
+/* keep the next sentences ready while the current one plays */
 function prefetchAhead(i){
   for(let k=1;k<=PREFETCH_AHEAD;k++) prefetch(i+k);
   trimClips(i);
@@ -8877,6 +8954,7 @@ function armNext(i){
   armWanted = ni;
   if(ni >= ST.sentences.length){ armed = { slot:-1, idx:-1 }; return; }
   if(armed.idx === ni && armed.slot >= 0 && armed.slot !== cur) return;
+  if(!clipUrls.has(warmKey(ni))) return;   /* not made yet: warmPump arms it when it lands */
   const slot = freeSlot();
   if(slot === cur) return;
   const el = players[slot];
@@ -8953,10 +9031,12 @@ function wordGap(w, el, runs, isOn){
 }
 function loadBounds(i){
   if(boundsCache.has(i)) return Promise.resolve(boundsCache.get(i));
-  return api(boundsUrl(i)).then(r=>r.ok?r.json():{tokens:[]})
-    .then(d=>{ fbNote(d); const t=(d&&d.tokens)||[]; boundsCache.set(i,t);
+  const url = boundsUrl(i), mine = () => boundsUrl(i) === url;   /* times of another voice are not ours */
+  return api(url).then(r=>r.ok?r.json():{tokens:[]})
+    .then(d=>{ const t=(d&&d.tokens)||[]; if(!mine()) return t;
+               fbNote(d); if(t.length) boundsCache.set(i,t);
                silCache.set(i,(d&&d.sil)||[]); return t; })
-    .catch(()=>{ boundsCache.set(i,[]); silCache.set(i,[]); return []; });
+    .catch(()=>[]);
 }
 
 /* ---------- core playback ---------- */
@@ -8965,7 +9045,7 @@ function startAt(i, viaHandoff){
   stopOffline();
   cancelGap(); wgReset(WG); i = clampIdx(i);
   let el;
-  if(armed.idx === i && armed.slot >= 0 && armed.slot !== cur){
+  if(armed.idx === i && armed.slot >= 0 && armed.slot !== cur && !players[armed.slot].error){
     cur = armed.slot; el = players[cur];   /* already loaded and waiting */
     armed = { slot:-1, idx:-1 };
   } else {
@@ -8983,9 +9063,19 @@ function startAt(i, viaHandoff){
   highlight(i, false); setPlayIcon(true);
   el.playbackRate = ST.speed; el.volume = ST.volume/100;
   clockReset(0);                          /* fresh sentence: restart the clock */
+  waitFrom = wallNow(); waiting = false;
   const seq = ++playSeq;
   el.onended = ()=> onEnded(i, seq);
-  el.onerror = ()=> setStatus("Could not load sentence "+(i+1)+".");
+  /* once more after a second, then stop: "playing" with no sound is a lie */
+  let again = true;
+  el.onerror = ()=>{
+    if(seq !== playSeq || !ST.playing) return;
+    if(again){ again = false;
+      setTimeout(()=>{ if(seq === playSeq && ST.playing){ el.src = audioUrl(i); el.playbackRate = ST.speed;
+        const p = el.play(); if(p && p.catch) p.catch(()=>{}); } }, 1000);
+      return; }
+    pause(); setStatus("Could not load sentence "+(i+1)+". Press play to try again.");
+  };
   loadBounds(i).then(()=>{ if(ST.wordhl && ST.idx===i) ensureWordSpans(i); });
   prefetchAhead(i);
   armNext(i);
@@ -9027,12 +9117,13 @@ function resume(){
     ST.playing = true; setPlayIcon(true); highlight(ST.idx, false);
     el.playbackRate = ST.speed; el.volume = ST.volume/100;
     clockReset(el.currentTime);           /* re-anchor where we paused */
+    waitFrom = wallNow(); waiting = false;
     el.play(); if(!rafId) rafId = requestAnimationFrame(follow); setStatus("");
     prefetchAhead(ST.idx); armNext(ST.idx);
   } else { startAt(ST.idx); }
 }
 function pause(){
-  cancelGap(); ST.playing = false; setPlayIcon(false);
+  cancelGap(); ST.playing = false; setPlayIcon(false); waiting = false;
   players.forEach(p=>{ try{ p.pause(); }catch(e){} });
   highlight(ST.idx, true); setStatus("Paused.");
 }
@@ -9577,13 +9668,13 @@ function openPayload(p, autoplay){
   ST.spoken = (typeof p.spoken === "string") ? p.spoken : "";
   ST.spans  = Array.isArray(p.spans) ? p.spans : [];
   handedOff = false; clearWarm(); boundsCache.clear(); silCache.clear();
+  let at = (ST.resume && p.pos>0 && p.pos<ST.sentences.length-1) ? Math.round(p.pos) : 0;
+  POS_SENT = at;
+  ST.idx = at;                      /* before renderDoc: it starts making the clips */
   $("#readerTitle").textContent = ST.title;
   renderDoc(); markSession(); updateCounter(); showReader();
   /* Continue where it was left (v3.51), like a film in a player. "Remember
      position" off, or a text never opened before, starts at the top. */
-  let at = (ST.resume && p.pos>0 && p.pos<ST.sentences.length-1) ? Math.round(p.pos) : 0;
-  POS_SENT = at;
-  prefetchAhead(at-1);
   if(autoplay){ startAt(at); }
   else{ ST.idx = at; highlight(at, true); setPlayIcon(false); ST.playing=false;
         setStatus(at ? "Continues from sentence "+(at+1)+" of "+ST.sentences.length+". Press play."
@@ -10897,26 +10988,9 @@ function offHighlightWord(i, t){
    nudge from Settings, applied via the voice stored in the manifest. Together
    with the server-side waveform timing this is what keeps the red word glued
    to the speech. */
-const OFFCLK = { pred:0, lastWall:0, lastObs:-1, ready:false };
-function offClockReset(t){
-  OFFCLK.pred = t||0;
-  OFFCLK.lastWall = (performance.now?performance.now():Date.now());
-  OFFCLK.lastObs = -1; OFFCLK.ready = true;
-}
-function offClockSample(observed, rate, playing){
-  const now = (performance.now?performance.now():Date.now());
-  if(!OFFCLK.ready){ offClockReset(observed); return OFFCLK.pred; }
-  const dt = (now - OFFCLK.lastWall)/1000; OFFCLK.lastWall = now;
-  if(playing) OFFCLK.pred += dt * (rate||1);
-  if(observed !== OFFCLK.lastObs){
-    OFFCLK.lastObs = observed;
-    const err = observed - OFFCLK.pred;
-    if(Math.abs(err) > 0.35) OFFCLK.pred = observed;
-    else OFFCLK.pred += err * 0.5;
-  }
-  if(OFFCLK.pred < 0) OFFCLK.pred = 0;
-  return OFFCLK.pred;
-}
+const OFFCLK = mkClock();
+function offClockReset(t){ clkReset(OFFCLK, t); }
+function offClockSample(observed, rate, playing){ return clkSample(OFFCLK, observed, rate, playing); }
 /* the offline map rides in the manifest, written at export time. A book
    exported before v26 has none, so word gap simply does nothing there until
    it is exported again; it never guesses. */
@@ -10936,7 +11010,7 @@ function offFollow(){
   const owf = wordGap(OWG, OFF.audio, offSil(OFF.idx), ()=>OFF.playing);
   if(ST.wordhl){
     const t = offClockSample(OFF.audio.currentTime||0, ST.speed*owf, owf!==0);
-    offHighlightWord(OFF.idx, t + WORD_LEAD + offCurOffsetSec());
+    if(OFFCLK.moved) offHighlightWord(OFF.idx, t + WORD_LEAD + offCurOffsetSec());
   }
   const dur = OFF.audio.duration;
   if(!OFF.handedOff && ST.gap <= 0 && dur && isFinite(dur)){
